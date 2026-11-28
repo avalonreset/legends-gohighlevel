@@ -1526,7 +1526,11 @@ def inspect_rebilling_status(
         hold_pending = bool(
             effective_mode == "setup_pending"
             or saas_mode == "setup_pending"
-            or str(payment_pending_reason or "").strip().upper() == "REBILLING"
+            or (
+                saas_mode != "activated"
+                and meta_saas_mode != "activated"
+                and str(payment_pending_reason or "").strip().upper() == "REBILLING"
+            )
         )
 
         v2_res = backend.request("GET", f"/saas-billing-v2/billing-config/LOCATION/{lid}")
@@ -1960,7 +1964,13 @@ def make_saas_hold_release_plan(
         if not isinstance(meta, dict):
             meta = {}
         meta_mode = str(meta.get("saasMode") or loc_mode or "not_activated")
-        payment_pending_reason = meta.get("paymentPendingReason")
+        meta_payment_pending_reason = meta.get("paymentPendingReason")
+        loc_payment_pending_reason = existing_saas.get("paymentPendingReason")
+        payment_pending_reason = (
+            meta_payment_pending_reason
+            if meta_payment_pending_reason is not None
+            else loc_payment_pending_reason
+        )
 
         if loc_mode == "activated" or meta_mode == "activated":
             raise HighLevelError(
@@ -1996,7 +2006,24 @@ def make_saas_hold_release_plan(
         already_released = (
             loc_mode == "not_activated"
             and meta_mode == "not_activated"
-            and payment_pending_reason is None
+            and meta_payment_pending_reason is None
+            and loc_payment_pending_reason is None
+        )
+        requests_block = (
+            None
+            if already_released
+            else {
+                "location_metadata": {
+                    "method": "PUT",
+                    "path": f"/saas-api/location-metadata/{lid}",
+                    "payload": metadata_payload,
+                },
+                "location_saas_settings": {
+                    "method": "PUT",
+                    "path": f"/locations/{lid}",
+                    "payload": location_payload,
+                },
+            }
         )
         targets.append(
             {
@@ -2010,18 +2037,7 @@ def make_saas_hold_release_plan(
                     "preserved_saas_settings_keys": sorted(existing_saas.keys()),
                 },
                 "already_released": already_released,
-                "requests": {
-                    "location_metadata": {
-                        "method": "PUT",
-                        "path": f"/saas-api/location-metadata/{lid}",
-                        "payload": metadata_payload,
-                    },
-                    "location_saas_settings": {
-                        "method": "PUT",
-                        "path": f"/locations/{lid}",
-                        "payload": location_payload,
-                    },
-                },
+                "requests": requests_block,
             }
         )
 
@@ -2046,18 +2062,39 @@ def apply_saas_hold_release_plan(
 
     completed_steps: list[str] = []
     results = []
+    writes_sent = 0
     current_lid: str | None = None
     try:
         for target in plan.get("targets", []):
             lid = valid_id(target["location_id"])
             current_lid = lid
-            reqs = target["requests"]
+            reqs = target.get("requests")
+            if target.get("already_released") or not isinstance(reqs, dict):
+                before = target.get("before") if isinstance(target.get("before"), dict) else {}
+                results.append(
+                    {
+                        "location_id": lid,
+                        "location_name": target.get("location_name"),
+                        "location_saas_mode": before.get("location_saas_mode", "not_activated"),
+                        "metadata_saas_mode": before.get("metadata_saas_mode", "not_activated"),
+                        "payment_pending_reason": before.get("payment_pending_reason"),
+                        "hold_pending": False,
+                        "already_released": True,
+                        "skipped": True,
+                        "writes_sent": 0,
+                        "verified": True,
+                    }
+                )
+                continue
+
             meta_req = reqs["location_metadata"]
             backend.request(meta_req["method"], meta_req["path"], body=meta_req["payload"])
+            writes_sent += 1
             completed_steps.append(f"location_metadata:{lid}")
 
             loc_req = reqs["location_saas_settings"]
             backend.request(loc_req["method"], loc_req["path"], body=loc_req["payload"])
+            writes_sent += 1
             completed_steps.append(f"location_saas_settings:{lid}")
 
             def _readback_state() -> tuple[str, str, Any, bool]:
@@ -2069,12 +2106,19 @@ def apply_saas_hold_release_plan(
                     else {}
                 )
                 l_mode = str((l_saas or {}).get("saasMode") or "not_activated")
+                l_reason = (l_saas or {}).get("paymentPendingReason")
                 m_res = backend.request("GET", f"/saas-api/location-metadata/{lid}")
                 m_obj = m_res.get("data", m_res) if isinstance(m_res, dict) else {}
                 m_mode = str((m_obj or {}).get("saasMode") or "not_activated")
                 m_reason = (m_obj or {}).get("paymentPendingReason")
-                ok = l_mode == "not_activated" and m_mode == "not_activated" and m_reason is None
-                return l_mode, m_mode, m_reason, ok
+                eff_reason = m_reason if m_reason is not None else l_reason
+                ok = (
+                    l_mode == "not_activated"
+                    and m_mode == "not_activated"
+                    and m_reason is None
+                    and l_reason is None
+                )
+                return l_mode, m_mode, eff_reason, ok
 
             l_mode, m_mode, m_reason, verified = _readback_state()
             for _ in range(4):
@@ -2097,6 +2141,9 @@ def apply_saas_hold_release_plan(
                     "metadata_saas_mode": m_mode,
                     "payment_pending_reason": m_reason,
                     "hold_pending": False,
+                    "already_released": False,
+                    "skipped": False,
+                    "writes_sent": 2,
                     "verified": True,
                 }
             )
@@ -2106,11 +2153,14 @@ def apply_saas_hold_release_plan(
         err.location_id = current_lid  # type: ignore[attr-defined]
         raise err from None
 
+    all_skipped = bool(results) and all(bool(item.get("skipped")) for item in results)
     return {
         "mode": "applied",
         "action": "release_saas_hold",
         "company_id": plan.get("company_id"),
         "count": len(results),
+        "skipped": all_skipped,
+        "writes_sent": writes_sent,
         "completed_steps": completed_steps,
         "verified": True,
         "results": results,

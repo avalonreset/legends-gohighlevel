@@ -2633,6 +2633,150 @@ class V038ProvisioningAndRebillingGuardTests(unittest.TestCase):
             )
         self.assertIn("activated", str(ctx_act.exception))
 
+    def test_rebilling_status_ignores_stale_rebilling_reason_on_activated_locations(self) -> None:
+        bclient = FakeBackendClient()
+        # Keep loc_alpha_1234 in setup_pending with REBILLING reason -> hold_pending=True
+        bclient.location_metadata["loc_alpha_1234"]["paymentPendingReason"] = "REBILLING"
+        # Add an already-activated location that retains GHL's stale historical paymentPendingReason="REBILLING"
+        bclient.locations["loc_act_stale"] = {
+            "id": "loc_act_stale",
+            "_id": "loc_act_stale",
+            "name": "Activated Stale Reason Co",
+            "email": "activated@example.com",
+            "companyId": bclient.company_id,
+            "settings": {
+                "saasSettings": {
+                    "saasMode": "activated",
+                    "paymentPendingReason": "REBILLING",
+                    "stripeCustomerId": "cus_act_stale",
+                    "twilioRebilling": {"enabled": True, "markup": 5},
+                    "mailgunRebilling": {"enabled": True, "markup": 5},
+                }
+            },
+            "reseller": {"active": True},
+            "permissions": dict(UNNERFED_LOCATION_PERMISSIONS),
+        }
+        bclient.location_metadata["loc_act_stale"] = {
+            "locationId": "loc_act_stale",
+            "companyId": bclient.company_id,
+            "saasMode": "activated",
+            "paymentPendingReason": "REBILLING",
+            "attachedRebillingConfig": {
+                "Phone": {"enabled": True, "markup": 5},
+                "Email": {"enabled": True, "markup": 5},
+            },
+            "twilioRebilling": {"enabled": True, "markup": 5},
+            "mailgunRebilling": {"enabled": True, "markup": 5},
+        }
+        bclient.saas_billing_v2["loc_act_stale"] = {
+            k: {"enabled": True, "optIn": True, "markup": 5}
+            for k in SAAS_BILLING_V2_KEYS
+        }
+
+        st = execute(
+            parser().parse_args(["rebilling-status", "--all-locations"]),
+            backend_factory=lambda company_id=None: bclient,
+        )
+        by_id = {loc["location_id"]: loc for loc in st["locations"]}
+        self.assertFalse(by_id["loc_act_stale"]["hold_pending"])
+        self.assertEqual(by_id["loc_act_stale"]["payment_pending_reason"], "REBILLING")
+        self.assertTrue(by_id["loc_alpha_1234"]["hold_pending"])
+        self.assertEqual(st["hold_pending_count"], 1)
+        self.assertEqual(st["hold_pending_location_ids"], ["loc_alpha_1234"])
+
+    def test_saas_hold_release_already_released_no_op_and_checks_both_stores(self) -> None:
+        bclient = FakeBackendClient()
+        # 1. Location already released in both stores -> requests=None and apply sends 0 HTTP PUTs
+        bclient.locations["loc_released_01"] = {
+            "id": "loc_released_01",
+            "_id": "loc_released_01",
+            "name": "Already Released Co",
+            "email": "released@example.com",
+            "companyId": bclient.company_id,
+            "settings": {
+                "saasSettings": {
+                    "saasMode": "not_activated",
+                    "paymentPendingReason": None,
+                    "twilioRebilling": {"enabled": False, "markup": 5},
+                    "mailgunRebilling": {"enabled": False, "markup": 5},
+                }
+            },
+            "reseller": {"active": True},
+            "permissions": dict(UNNERFED_LOCATION_PERMISSIONS),
+        }
+        bclient.location_metadata["loc_released_01"] = {
+            "locationId": "loc_released_01",
+            "companyId": bclient.company_id,
+            "saasMode": "not_activated",
+            "paymentPendingReason": None,
+            "twilioRebilling": {"enabled": False, "markup": 5},
+            "mailgunRebilling": {"enabled": False, "markup": 5},
+        }
+
+        prev = execute(
+            parser().parse_args(["saas-hold-release", "--location-id", "loc_released_01"]),
+            backend_factory=lambda company_id=None: bclient,
+        )
+        self.assertEqual(prev["mode"], "preview")
+        self.assertEqual(prev["writes_sent"], 0)
+        target = prev["plan"]["targets"][0]
+        self.assertTrue(target["already_released"])
+        self.assertIsNone(target["requests"])
+
+        bclient.requests_log.clear()
+        applied = execute(
+            parser().parse_args(
+                [
+                    "saas-hold-release",
+                    "--location-id",
+                    "loc_released_01",
+                    "--apply",
+                    "--confirm-plan",
+                    prev["plan"]["sha256"],
+                ]
+            ),
+            backend_factory=lambda company_id=None: bclient,
+        )
+        self.assertEqual(applied["mode"], "applied")
+        self.assertTrue(applied["verified"])
+        self.assertTrue(applied["skipped"])
+        self.assertEqual(applied["writes_sent"], 0)
+        self.assertEqual(applied["results"][0]["skipped"], True)
+        self.assertEqual(applied["results"][0]["writes_sent"], 0)
+        put_calls = [req for req in bclient.requests_log if req[0] == "PUT"]
+        self.assertEqual(put_calls, [])
+
+        # 2. If existing_saas still has paymentPendingReason="REBILLING" while metadata is None -> NOT already_released
+        bclient.locations["loc_released_01"]["settings"]["saasSettings"]["paymentPendingReason"] = "REBILLING"
+        prev_loc_reason = execute(
+            parser().parse_args(["saas-hold-release", "--location-id", "loc_released_01"]),
+            backend_factory=lambda company_id=None: bclient,
+        )
+        target_loc_reason = prev_loc_reason["plan"]["targets"][0]
+        self.assertFalse(target_loc_reason["already_released"])
+        self.assertEqual(target_loc_reason["before"]["payment_pending_reason"], "REBILLING")
+        self.assertIsInstance(target_loc_reason["requests"], dict)
+
+        bclient.requests_log.clear()
+        app_loc_reason = execute(
+            parser().parse_args(
+                [
+                    "saas-hold-release",
+                    "--location-id",
+                    "loc_released_01",
+                    "--apply",
+                    "--confirm-plan",
+                    prev_loc_reason["plan"]["sha256"],
+                ]
+            ),
+            backend_factory=lambda company_id=None: bclient,
+        )
+        self.assertTrue(app_loc_reason["verified"])
+        self.assertFalse(app_loc_reason["skipped"])
+        self.assertEqual(app_loc_reason["writes_sent"], 2)
+        put_calls_2 = [req for req in bclient.requests_log if req[0] == "PUT"]
+        self.assertEqual(len(put_calls_2), 2)
+
     def test_routes_json_validity_and_resources_discovery(self) -> None:
         from legends_gohighlevel.cli import resolve_resources
 
