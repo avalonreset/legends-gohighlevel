@@ -8,4 +8,4 @@ Live mutations require explicit confirmation of the active Location ID and previ
 
 If a request times out after submission, the provider may have changed state. Inspect remote state before repeating the operation. No automatic rollback is performed.
 
-Only the current release candidate is maintained during the 0.1 series. Reported compatibility and test coverage are in `docs/RELEASE-READINESS.md`.
+Only the current release series is maintained. Reported compatibility and test coverage are in `docs/RELEASE-READINESS.md`.

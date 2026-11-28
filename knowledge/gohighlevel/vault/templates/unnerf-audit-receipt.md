@@ -17,7 +17,7 @@
   - Sub-account Admin holds all 130 active Account Admin V2 scopes (`130/132` catalog items enabled):
   - `assignedToSupported: false` ("Only Assigned Data" off across all capabilities):
   - `botService: true` and `adPublishingReadOnly: false` verified:
-  - Primary email and `+hubpro` alias `locationIds` synchronized:
+  - Primary email and plus-alias `locationIds` synchronized:
 - Default Dashboard per-role RBAC unlocked (`POST /reporting/dashboards/:id/permissions`):
   - `agency_user: full`:
   - `account_admin: full`:

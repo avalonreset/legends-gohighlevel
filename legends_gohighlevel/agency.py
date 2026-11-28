@@ -843,10 +843,11 @@ def make_user_create_plan(
     clean_email = _validate_email(email, label="--email")
     utype = (user_type or "account").strip().lower()
     urole = (role or "admin").strip().lower()
-    if utype not in {"account", "agency"}:
-        raise HighLevelError("User --type must be 'account' or 'agency'.")
-    if urole not in {"admin", "user"}:
-        raise HighLevelError("User --role must be 'admin' or 'user'.")
+    if (utype, urole) != ("account", "admin"):
+        raise HighLevelError(
+            f"user-create provisions un-nerfed Account/Admin users only (type='account', role='admin'); "
+            f"refusing type={utype!r}, role={urole!r}."
+        )
 
     clean_locs: list[str] = []
     for raw_lid in location_ids or []:
@@ -855,7 +856,7 @@ def make_user_create_plan(
             lid = valid_id(text)
             if lid not in clean_locs:
                 clean_locs.append(lid)
-    if utype == "account" and not clean_locs:
+    if not clean_locs:
         raise HighLevelError("Provide at least one location ID in --location-ids for an account user.")
 
     directory = list_agency_users(backend, company_id=cid)["users"]
@@ -996,6 +997,15 @@ def apply_user_create_plan(
     cid = valid_id(str(plan["company_id"]))
     req = plan["proposed_request"]
     payload = dict(req["payload"])
+    plan_type = str(plan.get("type") or "").strip().lower()
+    plan_role = str(plan.get("role") or "").strip().lower()
+    payload_type = str(payload.get("type") or "").strip().lower()
+    payload_role = str(payload.get("role") or "").strip().lower()
+    if (plan_type, plan_role) != ("account", "admin") or (payload_type, payload_role) != ("account", "admin"):
+        raise HighLevelError(
+            f"user-create provisions un-nerfed Account/Admin users only (type='account', role='admin'); "
+            f"refusing plan type={plan_type!r}/role={plan_role!r} (payload type={payload_type!r}/role={payload_role!r})."
+        )
     requested_email = str(plan["email"]).strip().lower()
     effective_email = requested_email
     alias_fallback_used = False
@@ -2265,7 +2275,7 @@ def live_agency_audit(
                 }
             )
 
-    # Layer 2: Users, V2 scopes, Only Assigned Data, and +hubpro alias location sync
+    # Layer 2: Users, V2 scopes, Only Assigned Data, and plus-alias location sync
     users_summary = list_agency_users(backend, company_id=cid)
     users_detail = []
     for u in users_summary["users"]:
@@ -2293,7 +2303,7 @@ def live_agency_audit(
                 {
                     "layer": "user_alias_sync",
                     "base_email": pair["base_email"],
-                    "detail": "Primary email and +hubpro alias have different locationIds.",
+                    "detail": "Primary email and plus-alias have different locationIds.",
                     "records": pair["records"],
                     "union_location_ids": pair["union_location_ids"],
                 }

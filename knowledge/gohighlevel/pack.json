@@ -23,11 +23,11 @@
     },
     {
       "path": "index.md",
-      "sha256": "6b3091d278162f5f7b09cc97a7d0991299d7264ca86afac407a41dee68085717"
+      "sha256": "6920e652af71e63c0037e6c989e7c9c97e162d56b8ecd451d646b2e25492c870"
     },
     {
       "path": "internal-backend-and-dashboards.md",
-      "sha256": "110d44d5f66d86d8716fc5c7fdfc4b31f16e99b0af2f601c20bcb739e6e1d31a"
+      "sha256": "26812fc047b8fbed5405987e5c72f69211da4df626d678f5eadd19f77a5b711b"
     },
     {
       "path": "sources.md",
@@ -43,11 +43,11 @@
     },
     {
       "path": "templates/unnerf-audit-receipt.md",
-      "sha256": "a19964291d6f9364aaeb9e912f471e925af5efce59979e86fe8a9b741ed68cfe"
+      "sha256": "65576cea22c9b4d19960bdc59ee73799d4b7f7cf38d5264e12d918bd5b8c32bd"
     },
     {
       "path": "troubleshooting.md",
-      "sha256": "ff87539f42d68d8bf53cadb6072f8628bba471bfd7891ffdb7a7f032b064d5da"
+      "sha256": "b75d171c077d11fcaa4b427edc8958308a3ea855c26809947ccf3efb2befbce2"
     }
   ],
   "ontology": {

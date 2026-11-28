@@ -7,7 +7,7 @@
 
 ## 2. Member cannot see a newly provisioned sub-account when logged in with their primary email
 
-- **Cause:** If a member signed in natively using their primary email (`user@domain.com`) while provisioning assigned the new location to their `+hubpro` alias (`user+hubpro@domain.com`), the primary user record's `roles.locationIds` array is out of sync with the alias record.
+- **Cause:** If a member signed in natively using their primary email (`user@domain.com`) while provisioning assigned the new location to their plus-alias (`user+ghl@domain.com`), the primary user record's `roles.locationIds` array is out of sync with the alias record.
 - **Fix:** Run `legends-gohighlevel agency-users` or `legends-gohighlevel live-audit` to inspect `alias_pairs`, then run `legends-gohighlevel user-sync-locations --user-id <primaryUserId> --from-user-id <aliasUserId>` and apply with `--apply --confirm-user <primaryUserId> --confirm-plan <sha256>`.
 
 ## 3. `HighLevel HTTP 401` or `HTTP 403` during `doctor --live`

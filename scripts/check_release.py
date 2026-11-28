@@ -29,6 +29,7 @@ REQUIRED = [
     "MANIFEST.in",
     "pyproject.toml",
     "setup.py",
+    "routes.json",
     "wiki/index.md",
     "references/sources.md",
     "docs/AGENT-RECIPE.md",
@@ -69,6 +70,7 @@ FORBIDDEN = [
     r"(?i)[a-z0-9._%+-]+@gmail\.com",
     r"\bEAA(?!QplTDtestsecret)[A-Za-z0-9]{20,}\b",
     r"\bpit-(?!1234567890abcdef|abcdef1234567890|us-valid-token-999999|us-test-1234-5678-abcdef123456|valid-token-value-12345)[A-Za-z0-9_-]{16,}\b",
+    r"(?i)(?:hubpro|rankyrank|glitchyglitch)",
 ]
 FORBIDDEN_FILES = {".pem", ".key", ".p12", ".pfx", ".ps1", ".bat", ".cmd", ".vbs", ".ahk", ".ttf", ".otf"}
 PNG_METADATA_CHUNKS = {"tEXt", "iTXt", "zTXt", "eXIf"}
@@ -183,6 +185,10 @@ def check(root: Path = ROOT) -> list[str]:
         if changelog_path.is_file():
             if f"## {pkg_version} " not in changelog_path.read_text(encoding="utf-8-sig"):
                 errors.append(f"CHANGELOG.md missing heading for {pkg_version}")
+        readiness_path = root / "docs" / "RELEASE-READINESS.md"
+        if readiness_path.is_file():
+            if f"Release: `legends-gohighlevel` {pkg_version}." not in readiness_path.read_text(encoding="utf-8-sig"):
+                errors.append(f"docs/RELEASE-READINESS.md version != package version ({pkg_version})")
 
     pack_path = root / "knowledge" / "gohighlevel" / "pack.json"
     if pack_path.is_file():

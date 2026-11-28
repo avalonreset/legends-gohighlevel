@@ -26,7 +26,8 @@
           "wiki/index.md",
           "references/sources.md",
           "docs/AGENT-RECIPE.md",
-          "knowledge/gohighlevel/pack.json"
+          "knowledge/gohighlevel/pack.json",
+          "routes.json"
         ]
       }
     ],
@@ -84,7 +85,7 @@
       "X-ray internal GoHighLevel workflow steps for hardcoded sender emails, Meta Pixel IDs, and brand leaks, then rebrand all custom values and workflow steps",
       "Audit my GoHighLevel sub-account health, business profile, pipelines, and published workflows",
       "Un-nerf location feature flags, user V2 scopes, Default Dashboards, and 1.05x rebilling across all HighLevel sub-accounts",
-      "Inspect a HighLevel user's V1 permissions, V2 scopes, Only Assigned Data flags, and +hubpro alias locations",
+      "Inspect a HighLevel user's V1 permissions, V2 scopes, Only Assigned Data flags, and plus-alias locations",
       "Inspect my GoHighLevel pipelines, calendars, Workflows v3 definitions, Voice AI agents, and Custom Objects",
       "Preview and update a GoHighLevel contact, tag, opportunity, custom value, or workflow status with readback verification",
       "Audit HighLevel sub-account rebilling markups across all 14 metered SaaS Billing v2 products"

@@ -7,7 +7,7 @@ GoHighLevel splits its operational surface across two distinct HTTP planes. Unde
 | Plane | Base URL | Auth header | What it governs |
 |---|---|---|---|
 | **Official API v2 & Workflows v3** | `https://services.leadconnectorhq.com` | `Authorization: Bearer <GHL_PIT or GHL_ACCESS_TOKEN>`, `Version: 2021-07-28` (or `Version: v3` for Workflows v3) | Sub-account CRM data: contacts, tags, pipelines, opportunities, calendars, conversations, workflows, Workflows v3 definitions/logs, forms, surveys, funnels/redirects, custom objects/associations, Voice AI, Conversation AI, custom fields, and custom values. |
-| **Internal Web-App Backend** | `https://backend.leadconnectorhq.com` | `token-id: <Firebase_ID_Token>`, `Version: 2021-07-28`, `channel: APP`, `source: WEB_USER` | Agency-wide sub-account directory, 40 location feature flags, user V1/V2 scope catalogs, `+hubpro` user location assignments, Reporting V2 per-dashboard RBAC, Custom SMTP locks, 4-store + 14-product SaaS Billing v2 rebilling, Private Integration Token metadata, and dedicated email domains. |
+| **Internal Web-App Backend** | `https://backend.leadconnectorhq.com` | `token-id: <Firebase_ID_Token>`, `Version: 2021-07-28`, `channel: APP`, `source: WEB_USER` | Agency-wide sub-account directory, 40 location feature flags, user V1/V2 scope catalogs, plus-alias user location assignments, Reporting V2 per-dashboard RBAC, Custom SMTP locks, 4-store + 14-product SaaS Billing v2 rebilling, Private Integration Token metadata, and dedicated email domains. |
 
 Sub-account Private Integration Tokens (`pit-...`) cannot call `backend.leadconnectorhq.com` endpoints such as `/reporting/dashboards/:id/permissions`, `/users/permissions`, or `/saas-billing-v2/billing-config/LOCATION/:id`. Conversely, `legends-gohighlevel` uses `BackendClient` with an active worker `token-id` to inspect and govern agency-level and dashboard-level state.
 
@@ -20,7 +20,7 @@ When a headless or containerized Chromium worker is signed into `app.gohighlevel
 ```
 
 - **Do:** Configure `~/.config/legends-gohighlevel/agency.json` with `company_id`, `worker_ssh`, `worker_container`, and `worker_user_id` (or pass `GHL_TOKEN_ID` in the environment). `BackendClient` reads the latest valid `eyJ...` Firebase JWT directly from `*.ldb` and `*.log` files in IndexedDB over SSH without disturbing the running Chromium session.
-- **Never:** Do not read or decrypt `/profile/Default/Cookies` (SQLite cookie store) and do not call `/oauth/2/login/proxy` with decrypted browser cookies. Reading IndexedDB `.ldb`/`.log` files is read-only, requires no decryption, and works for all `backend.leadconnectorhq.com` endpoints.
+- **Never:** Never read or scan local Windows/macOS desktop browser profiles or IndexedDB folders (`AppData\Local\Google\Chrome`, Edge, Brave, or `Library/Application Support/...`), never read or decrypt `/profile/Default/Cookies` (SQLite cookie store), and never call `/oauth/2/login/proxy` with decrypted browser cookies. IndexedDB `.ldb`/`.log` extraction is read-only, requires no decryption, and applies strictly inside the dedicated remote Linux container over `worker_ssh`.
 
 ## 3. The 5-layer sub-account governance architecture
 
@@ -44,7 +44,7 @@ legends-gohighlevel location-unnerf --all-locations
 legends-gohighlevel location-unnerf --all-locations --apply --confirm-plan SHA256_FROM_PREVIEW
 ```
 
-### Layer 2: User V1 permissions, V2 scopes, Only Assigned Data, and `+hubpro` aliases
+### Layer 2: User V1 permissions, V2 scopes, Only Assigned Data, and plus-aliases
 
 Inspect all users or deep-inspect and un-nerf a specific user with:
 
@@ -60,7 +60,7 @@ Key backend rules for Layer 2:
 1. **57 camelCase V1 boolean switches (`user.permissions`):** HighLevel's `GET /users/{id}` returns 57 camelCase boolean switches (including `nativeIntegrationsEnabled`, `privateIntegrationLocationEnabled`, and `subscriptionEnabled` in camelCase, plus 9 read-only/restriction switches that must be `false`: `adPublishingReadOnly`, `assignedDataOnly`, `campaignsReadOnly`, `conversationsReadOnly`, `customMenuLinkReadOnly`, `funnelsReadOnly`, `settingsReadOnly`, `websitesReadOnly`, `workflowsReadOnly`).
 2. **132-item Account Admin V2 catalog (`GET /users/permissions?userId={id}&type=account&role=admin`):** Returns a dictionary of 132 capabilities. On a fully un-nerfed `account_admin`, **130 of 132** items have `enabled: true`, and only the 2 mutually exclusive readonly items (`campaigns.readonly` and `workflows.readonly`) are `enabled: false` because `campaigns.write` and `workflows.write` are enabled.
 3. **Only Assigned Data (`userConfig.assignedToSupported`):** Inside `GET /users/permissions`, capabilities such as `contacts.readonly`, `opportunities.readonly`, `calendars.readonly`, and `dashboard/stats.readonly` include `userConfig.assignedToSupported`. When `false` (along with V1 `assignedDataOnly: false`), the user can view all records in the sub-account rather than only records explicitly assigned to their user ID.
-4. **Primary email vs. `+hubpro` alias location sync (`PUT /users/{userId}`):** If a member has both a primary email user record (`user@domain.com`) and a provisioned `+hubpro` alias (`user+hubpro@domain.com`), both records must hold the same `roles.locationIds` array so the member sees all of their sub-accounts regardless of which login they use.
+4. **Primary email vs. plus-alias location sync (`PUT /users/{userId}`):** If a member has both a primary email user record (`user@domain.com`) and a provisioned plus-alias (`user+ghl@domain.com`), both records must hold the same `roles.locationIds` array so the member sees all of their sub-accounts regardless of which login they use.
 5. **Critical `PUT /users/{userId}` payload requirement:** HighLevel requires `companyId`, `type`, `role`, and `locationIds` at the **top level** of the JSON body. Use `user-sync-locations` to preview and apply this safely:
    ```sh
    legends-gohighlevel user-sync-locations --user-id PRIMARY_USER_ID --from-user-id ALIAS_USER_ID
@@ -135,7 +135,7 @@ HighLevel's agency web UI frequently restructures its inline sub-account creatio
 
 ## 1-Command 5-Layer Full Un-Nerf (`location-full-unnerf`)
 
-To remediate all 5 governance layers on one or more sub-accounts (and optional user email + `+hubpro` alias) in a single preview plan and a single confirmation pass:
+To remediate all 5 governance layers on one or more sub-accounts (and optional user email + plus-alias) in a single preview plan and a single confirmation pass:
 
 ```sh
 legends-gohighlevel location-full-unnerf --location-ids LOCATION_1,LOCATION_2 --email user@example.com

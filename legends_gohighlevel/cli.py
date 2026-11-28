@@ -392,7 +392,7 @@ def parser() -> argparse.ArgumentParser:
     loc_un.add_argument("--apply", action="store_true")
     loc_un.add_argument("--confirm-plan", help="SHA-256 from the reviewed preview.")
 
-    ag_users = sub.add_parser("agency-users", help="List all agency and sub-account users and check +hubpro alias location sync.")
+    ag_users = sub.add_parser("agency-users", help="List all agency and sub-account users and check plus-alias location sync.")
     ag_users.add_argument("--company-id")
 
     u_inspect = sub.add_parser("user-inspect", help="Deep-inspect a user's V1 permissions, V2 scopes, catalog items, and Only Assigned Data flags.")
@@ -403,7 +403,7 @@ def parser() -> argparse.ArgumentParser:
     u_sync = sub.add_parser("user-sync-locations", help="Preview or apply locationIds synchronization for a user via PUT /users/:id.")
     u_sync.add_argument("--user-id", required=True)
     u_sync.add_argument("--location-ids", help="Comma-separated list of locationIds to assign.")
-    u_sync.add_argument("--from-user-id", help="Copy locationIds from another user record (e.g. +hubpro alias).")
+    u_sync.add_argument("--from-user-id", help="Copy locationIds from another user record (e.g. a +ghl plus-alias).")
     u_sync.add_argument("--company-id")
     u_sync.add_argument("--apply", action="store_true")
     u_sync.add_argument("--confirm-user")
@@ -424,8 +424,19 @@ def parser() -> argparse.ArgumentParser:
     u_create.add_argument("--name")
     u_create.add_argument("--location-id", help="Single locationId to assign (merged with --location-ids).")
     u_create.add_argument("--location-ids", help="Comma-separated list of locationIds to assign.")
-    u_create.add_argument("--type", dest="user_type", choices=["account", "agency"], default="account")
-    u_create.add_argument("--role", choices=["admin", "user"], default="admin")
+    u_create.add_argument(
+        "--type",
+        dest="user_type",
+        choices=["account"],
+        default="account",
+        help="User type (restricted to 'account' for un-nerfed Account/Admin provisioning).",
+    )
+    u_create.add_argument(
+        "--role",
+        choices=["admin"],
+        default="admin",
+        help="User role (restricted to 'admin' for un-nerfed Account/Admin provisioning).",
+    )
     u_create.add_argument("--allow-alias-fallback", action="store_true", help="Retry with local+<alias-tag>@domain if primary email hits cross-agency uniqueness conflict.")
     u_create.add_argument("--alias-tag", default="ghl", help="Configurable plus-alias tag used with --allow-alias-fallback (default: ghl).")
     u_create.add_argument("--attach-if-exists", action="store_true", help="Attach locationIds and un-nerf if an Account/Admin user with this email already exists.")
@@ -576,7 +587,7 @@ def parser() -> argparse.ArgumentParser:
     prof_mat.add_argument("--profiles", help="Optional comma-separated list of profile names.")
 
     prof_set = sub.add_parser("subaccount-profile-set", help="Save or update a named sub-account profile (location_id + PIT) in ~/.config/legends-gohighlevel/config.json.")
-    prof_set.add_argument("--profile-name", required=True, help="Profile key (e.g. klant-a or test-2).")
+    prof_set.add_argument("--profile-name", required=True, help="Profile key (e.g. client-a or test-2).")
     prof_set.add_argument("--location-id", required=True)
     prof_set.add_argument("--pit", help="Path reference (@/path/to/pit.txt) for sub-account PIT (or set GHL_PIT / --pit-file / --pit-stdin; raw token literals on argv are refused).")
     prof_set.add_argument("--pit-file", help="File path containing the sub-account Private Integration Token.")
@@ -2364,6 +2375,8 @@ def main(argv: list[str] | None = None) -> int:
         err_payload: dict[str, object] = {"ok": False, "error": str(exc)}
         if hasattr(exc, "location_id") and getattr(exc, "location_id") is not None:
             err_payload["location_id"] = getattr(exc, "location_id")
+        if hasattr(exc, "user_id") and getattr(exc, "user_id") is not None:
+            err_payload["user_id"] = getattr(exc, "user_id")
         if hasattr(exc, "completed_steps"):
             err_payload["completed_steps"] = list(getattr(exc, "completed_steps") or [])
         print(json.dumps(err_payload), file=sys.stderr)

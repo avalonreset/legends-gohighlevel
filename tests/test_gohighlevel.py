@@ -22,6 +22,7 @@ from legends_gohighlevel.agency import (
     apply_snapshot_push_plan,
     apply_snapshot_refresh_plan,
     apply_unlock_dashboards_plan,
+    apply_user_create_plan,
     apply_user_sync_locations_plan,
     apply_user_unnerf_plan,
     apply_workflow_bulk_status_plan,
@@ -46,6 +47,7 @@ from legends_gohighlevel.agency import (
     make_snapshot_push_plan,
     make_snapshot_refresh_plan,
     make_unlock_dashboards_plan,
+    make_user_create_plan,
     make_user_sync_locations_plan,
     make_user_unnerf_plan,
     make_workflow_bulk_status_plan,
@@ -412,7 +414,7 @@ class FakeBackendClient:
             "usr_alias_1234": {
                 "id": "usr_alias_1234",
                 "name": "Member One Alias",
-                "email": "member+hubpro@example.com",
+                "email": "member+ghl@example.com",
                 "roles": {
                     "type": "account",
                     "role": "admin",
@@ -1015,7 +1017,7 @@ class AgencyBackendControlTests(unittest.TestCase):
             s for s in fb.users["usr_primary_1234"]["scopes"] if s != "forms.write"
         ]
 
-        # Initial audit should detect nerfed location flags, nerfed user, out-of-sync +hubpro alias, locked dashboard, locked SMTP, and rebilling drift
+        # Initial audit should detect nerfed location flags, nerfed user, out-of-sync plus-alias, locked dashboard, locked SMTP, and rebilling drift
         audit_before = live_agency_audit(fb)
         self.assertFalse(audit_before["ok"])
         layers = [issue["layer"] for issue in audit_before["issues"]]
@@ -1064,7 +1066,7 @@ class AgencyBackendControlTests(unittest.TestCase):
         dash_applied = apply_unlock_dashboards_plan(fb, dash_plan, confirm_plan=dash_plan["sha256"])
         self.assertTrue(dash_applied["verified"])
 
-        # Sync primary user locationIds from +hubpro alias via preview + apply
+        # Sync primary user locationIds from plus-alias via preview + apply
         sync_plan = make_user_sync_locations_plan(
             fb,
             user_id="usr_primary_1234",
@@ -2805,6 +2807,96 @@ class V038ProvisioningAndRebillingGuardTests(unittest.TestCase):
         self.assertEqual(planes_seen, {"official_api_v2", "workflows_api_v3", "internal_backend"})
         for expected_cmd in ("user-create", "location-provision", "saas-hold-release", "rebilling-sync", "workflow-step-types"):
             self.assertIn(expected_cmd, commands_seen)
+
+    def test_user_create_fails_closed_for_non_account_admin(self) -> None:
+        from legends_gohighlevel.agency import plan_digest
+
+        bclient = FakeBackendClient()
+        bclient.requests_log.clear()
+
+        for bad_type, bad_role in (("agency", "admin"), ("account", "user"), ("agency", "user")):
+            with self.assertRaises(HighLevelError) as ctx:
+                make_user_create_plan(
+                    bclient,
+                    email="member@example.com",
+                    first_name="Non",
+                    last_name="Admin",
+                    location_ids=["loc_alpha_1234"],
+                    user_type=bad_type,
+                    role=bad_role,
+                    attach_if_exists=True,
+                    allow_alias_fallback=True,
+                )
+            self.assertIn("Account/Admin", str(ctx.exception))
+        # Fail closed before any network call or write
+        self.assertEqual(bclient.requests_log, [])
+
+        # apply_user_create_plan also fails closed with 0 writes on any non-account/admin plan
+        for plan_type, plan_role, payload_type, payload_role in (
+            ("agency", "admin", "agency", "admin"),
+            ("account", "user", "account", "user"),
+            ("account", "admin", "agency", "admin"),
+            ("account", "admin", "account", "user"),
+        ):
+            plan_core = {
+                "resource": "user",
+                "action": "create_user",
+                "company_id": bclient.company_id,
+                "email": "crossagency@example.com",
+                "type": plan_type,
+                "role": plan_role,
+                "location_ids": ["loc_alpha_1234"],
+                "allow_alias_fallback": True,
+                "alias_fallback_email": "member+ghl@example.com",
+                "existing_alias_user_id": "usr_alias_1234",
+                "attach_if_exists": True,
+                "proposed_request": {
+                    "method": "POST",
+                    "path": "/users/",
+                    "payload": {
+                        "companyId": bclient.company_id,
+                        "email": "crossagency@example.com",
+                        "type": payload_type,
+                        "role": payload_role,
+                        "locationIds": ["loc_alpha_1234"],
+                        "permissions": dict(UNNERFED_V1_PERMISSIONS),
+                        "scopes": [],
+                        "scopesAssignedToOnly": [],
+                    },
+                },
+            }
+            forged_plan = {**plan_core, "sha256": plan_digest(plan_core)}
+            with self.assertRaises(HighLevelError) as ctx_apply:
+                apply_user_create_plan(bclient, forged_plan, confirm_plan=forged_plan["sha256"])
+            self.assertIn("Account/Admin", str(ctx_apply.exception))
+        self.assertEqual(bclient.requests_log, [])
+
+        # CLI parser restricts --type to account and --role to admin
+        for bad_flag in (["--type", "agency"], ["--role", "user"]):
+            with patch("sys.stderr", new_callable=io.StringIO):
+                with self.assertRaises(SystemExit):
+                    parser().parse_args(
+                        [
+                            "user-create",
+                            "--email",
+                            "owner@example.com",
+                            "--location-ids",
+                            "loc_alpha_1234",
+                            *bad_flag,
+                        ]
+                    )
+
+    def test_cli_main_forwards_user_id_in_error_json(self) -> None:
+        err = HighLevelError("User readback verification failed for user usr_readback_9999.")
+        err.user_id = "usr_readback_9999"  # type: ignore[attr-defined]
+        buf = io.StringIO()
+        with patch("legends_gohighlevel.cli.execute", side_effect=err), patch("sys.stderr", buf):
+            rc = main(["doctor"])
+        self.assertEqual(rc, 1)
+        payload = json.loads(buf.getvalue())
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["user_id"], "usr_readback_9999")
+        self.assertIn("usr_readback_9999", payload["error"])
 
 
 if __name__ == "__main__":

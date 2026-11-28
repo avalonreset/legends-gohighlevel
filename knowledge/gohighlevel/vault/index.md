@@ -4,7 +4,7 @@ Use this vault with the CLI or as a plain Markdown reference. Read the dated [so
 
 | Task | Runbook | Evidence to keep privately |
 |---|---|---|
-| Audit live agency sub-accounts, 5-layer governance, `+hubpro` aliases, Default Dashboard RBAC, and rebilling | [Internal Backend API and Dashboards](internal-backend-and-dashboards.md) | `live-audit` summary, `dashboard-permissions` readback, `rebilling-status` readback, and user location sync receipt |
+| Audit live agency sub-accounts, 5-layer governance, plus-aliases, Default Dashboard RBAC, and rebilling | [Internal Backend API and Dashboards](internal-backend-and-dashboards.md) | `live-audit` summary, `dashboard-permissions` readback, `rebilling-status` readback, and user location sync receipt |
 | Connect a scoped token and audit V1/V2 user scopes | [Authentication and Scopes](authentication.md) | Scope and verification result (`doctor --live` or `user-inspect`), never token value |
 | Inspect CRM, Workflows v3, Agent Studio AI, or Custom Objects, or apply a previewed change | [CRM Operations](crm-operations.md) | Preview JSON, SHA-256 hash, approval, and post-write readback |
 | Configure safe rebilling (`1.05x`), unlock Custom SMTP, or un-nerf sub-accounts | [Agency Governance and Rebilling](agency-governance.md) | Rebilling audit output, 4-store + 14-product readback, user scope audit, and dashboard RBAC audit |

@@ -24,6 +24,8 @@ def main() -> int:
     assert recipe.name == "AGENT-RECIPE.md", recipe.name
     pack_manifest = Path(info["pack_manifest"])
     assert pack_manifest.is_file(), str(pack_manifest)
+    routes = Path(info["routes"])
+    assert routes.is_file(), str(routes)
     pack = json.loads(pack_manifest.read_text(encoding="utf-8"))
     assert pack["schema"] == "legends.knowledge-pack/v1", pack.get("schema")
     for item in pack["files"]:
