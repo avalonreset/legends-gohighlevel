@@ -1,4 +1,4 @@
-include LICENSE README.md AGENTS.md SECURITY.md CHANGELOG.md THIRD_PARTY_NOTICES.md CONTRIBUTING.md
+include LICENSE README.md AGENTS.md SECURITY.md CHANGELOG.md THIRD_PARTY_NOTICES.md CONTRIBUTING.md routes.json
 include NOTICE CITATION.cff SUPPORT.md CODE_OF_CONDUCT.md .legends-module .legends-router-pin setup.py
 recursive-include wiki *.md
 recursive-include references *.md

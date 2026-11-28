@@ -83,7 +83,15 @@ legends-gohighlevel unlock-dashboards --all-locations
 legends-gohighlevel unlock-dashboards --all-locations --apply --confirm-plan SHA256_FROM_PREVIEW
 ```
 
-## 5. Sub-account billing holds and 24-hour grace deletion
+## 5. Sub-account billing holds, exclusion guards, hold release, and 24-hour grace deletion
 
 - **Billing Hold (`payment_method_required`):** Before releasing sub-account access to a member or client, enable Stripe rebilling on the location (`Rebilling is on hold, pending payment`) and grant the sub-account admin `locations.billing.manage` (`View and Manage Billing Details`) plus `internaltools.billing-common.write` (`Account Billing 1/1`) so they can enter their own payment card on `/v2/location/{locationId}/payment_setup`.
+- **Rebilling Hold Exclusion Guard (House/Internal Sub-Accounts):** Calling `POST /saas_service/saas-config/{locationId}/enable-saas` on an internal/house sub-account moves it from `not_activated` (agency-wallet billing) to `setup_pending` (`paymentPendingReason: "REBILLING"`), triggering the `"Payment not on file"` banner. Protect non-rebilled internal sub-accounts by listing their IDs in `excluded_rebilling_location_ids` inside `~/.config/legends-gohighlevel/agency.json` (or `GHL_EXCLUDED_REBILLING_LOCATION_IDS`), passing `--exclude-location-ids` or `--no-hold`, and relying on `rebilling-sync --all-locations` defaulting holds OFF unless `--enable-hold` is explicitly passed.
+- **Releasing an Unintended Billing Hold (`saas-hold-release`):** To revert a `setup_pending` hold back to `not_activated` (`paymentPendingReason: null`) across both `PUT /saas-api/location-metadata/{locationId}` and `PUT /locations/{locationId}` (preserving all existing `settings.saasSettings` fields) with readback verification, run:
+  ```sh
+  legends-gohighlevel saas-hold-release --location-id LOCATION_ID
+  legends-gohighlevel saas-hold-release --location-id LOCATION_ID --apply --confirm-plan SHA256_FROM_PREVIEW
+  ```
+  (`saas-hold-release` fails closed if a location has `saasMode == "activated"` so active paid client subscriptions cannot be deactivated.)
+- **Duplicate Stripe Customer Guard:** Before calling `enable-saas`, `location-provision` and `rebilling-sync` inspect `settings.saasSettings.saasMode` and `stripeCustomerId` on the location; if already `setup_pending`, `activated`, or holding a Stripe customer ID, `enable-saas` is skipped cleanly.
 - **Soft Deletion (`DELETE /locations/{locationId}?newAccount=false`):** Deleting a sub-account schedules a 24-hour grace period (`deletionScheduledAt: now + 24h`) before permanent purge. Always remove or reassign orphan test users after retiring canary locations.

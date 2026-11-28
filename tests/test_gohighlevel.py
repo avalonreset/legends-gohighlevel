@@ -430,6 +430,14 @@ class FakeBackendClient:
         }
         self.smtp_blocked = {"loc_alpha_1234": True}
         self.twilio_accounts: dict[str, dict] = {}
+        self.excluded_rebilling_location_ids: list[str] = []
+        self.stripe_connect_id: str = "acct_test_connect_123"
+        self.requests_log: list[tuple[str, str, dict | None, dict | None]] = []
+        self.enable_saas_calls: dict[str, int] = {}
+        self.conflict_emails: set[str] = set()
+        self.new_location_initial_saas_mode: str = "setup_pending"
+        self.new_location_initial_stripe_customer_id: str | None = "cus_clone_1"
+        self.fail_on_route: dict[tuple[str, str], str] = {}
 
     def request(
         self,
@@ -438,6 +446,55 @@ class FakeBackendClient:
         body: dict | None = None,
         query: dict | None = None,
     ) -> dict:
+        self.requests_log.append((method, path, dict(body) if isinstance(body, dict) else body, dict(query) if isinstance(query, dict) else query))
+        for (f_method, f_substr), f_msg in self.fail_on_route.items():
+            if method == f_method and f_substr in path:
+                raise HighLevelError(f_msg)
+        if method == "GET" and path.startswith("/companies/"):
+            return {"company": {"id": self.company_id, "stripeConnectId": self.stripe_connect_id}}
+        if method == "POST" and path in {"/users/", "/users"}:
+            assert body is not None
+            em = str(body.get("email") or "").strip().lower()
+            if em in self.conflict_emails:
+                raise HighLevelError(
+                    "HighLevel backend HTTP 400 (duplicate/email conflict) on POST /users/; inspect payload."
+                )
+            new_uid = f"usr_created_{len(self.users) + 1:04d}"
+            created_user = {
+                "id": new_uid,
+                "firstName": body.get("firstName"),
+                "lastName": body.get("lastName"),
+                "name": body.get("name"),
+                "email": body.get("email"),
+                "roles": {
+                    "type": body.get("type", "account"),
+                    "role": body.get("role", "admin"),
+                    "locationIds": list(body.get("locationIds") or []),
+                },
+                "permissions": dict(body.get("permissions") or {}),
+                "scopes": list(body.get("scopes") or []),
+                "scopesAssignedToOnly": list(body.get("scopesAssignedToOnly") or []),
+            }
+            self.users[new_uid] = created_user
+            return dict(created_user)
+        if method == "POST" and path.startswith("/saas_service/saas-config/") and path.endswith("/enable-saas"):
+            lid = path.split("/")[3]
+            self.enable_saas_calls[lid] = self.enable_saas_calls.get(lid, 0) + 1
+            loc = self.locations.setdefault(lid, {"id": lid, "_id": lid, "companyId": self.company_id})
+            settings = dict(loc.get("settings") or {})
+            saas = dict(settings.get("saasSettings") or {})
+            saas["saasMode"] = "setup_pending"
+            saas["stripeCustomerId"] = f"cus_enabled_{lid}"
+            saas["paymentPendingReason"] = "REBILLING"
+            settings["saasSettings"] = saas
+            loc["settings"] = settings
+            meta = self.location_metadata.setdefault(lid, {"locationId": lid, "companyId": self.company_id})
+            meta["saasMode"] = "setup_pending"
+            meta["stripeCustomerId"] = f"cus_enabled_{lid}"
+            meta["paymentPendingReason"] = "REBILLING"
+            return {"ok": True, "stripeCustomerId": f"cus_enabled_{lid}"}
+        if method == "PUT" and path.startswith("/saas-api/saas-config/allow-attach-rebilling/"):
+            return {"ok": True}
         if method == "POST" and path == "/conversations/providers/twilio/setup/subaccount":
             lid = (query or {}).get("locationId", "loc_alpha_1234")
             acc = self.twilio_accounts.setdefault(lid, {})
@@ -563,13 +620,18 @@ class FakeBackendClient:
             return {"users": list(self.users.values())}
         if method == "GET" and path == "/users/permissions":
             excluded = {pair[0] for pair in MUTUALLY_EXCLUSIVE_V2_SCOPES}
-            uid = (query or {}).get("userId", "usr_primary_1234")
-            cur_scopes = set(self.users[uid]["scopes"])
+            uid = (query or {}).get("userId")
+            if uid and uid in self.users:
+                cur_scopes = set(self.users[uid]["scopes"])
+                assigned_only = set(self.users[uid].get("scopesAssignedToOnly") or [])
+            else:
+                cur_scopes = {s for s in CRITICAL_ACCOUNT_ADMIN_V2_SCOPES if s not in excluded}
+                assigned_only = set()
             catalog = {}
             for s in CRITICAL_ACCOUNT_ADMIN_V2_SCOPES:
                 catalog[s] = {
                     "enabled": (s not in excluded) and (s in cur_scopes),
-                    "userConfig": {"assignedToSupported": False},
+                    "userConfig": {"assignedToSupported": s in assigned_only},
                 }
             return {"permissions": catalog}
         if method == "GET" and path.startswith("/users/"):
@@ -718,31 +780,40 @@ class FakeBackendClient:
             return {"success": True}
         if method == "POST" and path == "/locations/":
             assert body is not None
+            if "firstName" in body or "lastName" in body:
+                raise HighLevelError(
+                    "HighLevel backend HTTP 422 on POST /locations/; firstName/lastName not allowed."
+                )
             new_id = f"loc_cloned_{len(self.locations) + 1:04d}"
+            init_mode = self.new_location_initial_saas_mode
+            init_cus = self.new_location_initial_stripe_customer_id
+            saas_cfg: dict = {
+                "saasMode": init_mode,
+                "twilioRebilling": {"enabled": False, "markup": 5},
+                "mailgunRebilling": {"enabled": False, "markup": 5},
+            }
+            if init_cus:
+                saas_cfg["stripeCustomerId"] = init_cus
             new_loc = {
                 "id": new_id,
                 "_id": new_id,
                 "name": body["name"],
+                "email": body.get("email"),
                 "country": body.get("country", "NL"),
                 "timezone": body.get("timezone", "Europe/Amsterdam"),
                 "companyId": self.company_id,
                 "settings": {
-                    "saasSettings": {
-                        "saasMode": "setup_pending",
-                        "stripeCustomerId": "cus_clone_1",
-                        "twilioRebilling": {"enabled": False, "markup": 5},
-                        "mailgunRebilling": {"enabled": False, "markup": 5},
-                    }
+                    "saasSettings": saas_cfg,
                 },
                 "reseller": {"active": True},
                 "permissions": dict(UNNERFED_LOCATION_PERMISSIONS),
             }
             self.locations[new_id] = new_loc
-            self.location_metadata[new_id] = {
+            meta_doc: dict = {
                 "locationId": new_id,
                 "companyId": self.company_id,
-                "saasMode": "setup_pending",
-                "stripeCustomerId": "cus_clone_1",
+                "saasMode": init_mode,
+                "paymentPendingReason": "REBILLING" if init_mode == "setup_pending" else None,
                 "attachedRebillingConfig": {
                     "Phone": {"enabled": True, "markup": 5},
                     "Email": {"enabled": True, "markup": 5},
@@ -750,8 +821,11 @@ class FakeBackendClient:
                 "twilioRebilling": {"enabled": False, "markup": 5},
                 "mailgunRebilling": {"enabled": False, "markup": 5},
             }
+            if init_cus:
+                meta_doc["stripeCustomerId"] = init_cus
+            self.location_metadata[new_id] = meta_doc
             self.saas_billing_v2[new_id] = {
-                k: {"enabled": True, "optIn": True, "markup": 5}
+                k: {"enabled": init_mode in {"activated", "setup_pending"}, "optIn": True, "markup": 5}
                 for k in SAAS_BILLING_V2_KEYS
             }
             self.workflows_by_loc[new_id] = [
@@ -1999,6 +2073,594 @@ class CrmAndMutationTests(unittest.TestCase):
         bclient = FakeBackendClient()
         with self.assertRaises(HighLevelError):
             make_location_create_plan(bclient, name="Missing Email Subaccount")
+
+
+class V038ProvisioningAndRebillingGuardTests(unittest.TestCase):
+    def test_backend_users_path_allowlist_and_write_gate_hardening(self) -> None:
+        from legends_gohighlevel.api import BackendClient
+
+        bc = BackendClient(token_id="valid-token-value-12345", company_id="cmp_12345678")
+        # Allowed read & write user paths
+        for p in ("/users/", "/users", "/users/usr_12345678"):
+            self.assertTrue(bc._allowed_path(p), f"Expected _allowed_path True for {p}")
+            self.assertTrue(bc._allowed_write_path(p), f"Expected _allowed_write_path True for {p}")
+
+        # Read-only user paths must NOT be writable
+        for p in ("/users/search", "/users/permissions"):
+            self.assertTrue(bc._allowed_path(p), f"Expected _allowed_path True for {p}")
+            self.assertFalse(bc._allowed_write_path(p), f"Expected _allowed_write_path False for {p}")
+
+        # Path traversal and invalid user paths must be refused
+        for bad in ("/users/../companies/cmp_12345678", "/users/usr_12345678/delete", "/users/short", "/users//"):
+            self.assertFalse(bc._allowed_path(bad), f"Expected _allowed_path False for {bad}")
+            self.assertFalse(bc._allowed_write_path(bad), f"Expected _allowed_write_path False for {bad}")
+
+    def test_user_create_preview_apply_alias_fallback_and_fail_closed_guards(self) -> None:
+        bclient = FakeBackendClient()
+        # 1. Happy path preview + apply
+        prev = execute(
+            parser().parse_args(
+                [
+                    "user-create",
+                    "--email",
+                    "newowner@example.com",
+                    "--first-name",
+                    "Jane",
+                    "--last-name",
+                    "Doe",
+                    "--location-ids",
+                    "loc_alpha_1234",
+                ]
+            ),
+            backend_factory=lambda company_id=None: bclient,
+        )
+        self.assertEqual(prev["mode"], "preview")
+        self.assertEqual(prev["writes_sent"], 0)
+        payload = prev["plan"]["proposed_request"]["payload"]
+        self.assertEqual(payload["companyId"], bclient.company_id)
+        self.assertEqual(payload["firstName"], "Jane")
+        self.assertEqual(payload["lastName"], "Doe")
+        self.assertEqual(payload["name"], "Jane Doe")
+        self.assertEqual(payload["email"], "newowner@example.com")
+        self.assertEqual(payload["source"], "agency_team")
+        self.assertEqual(payload["type"], "account")
+        self.assertEqual(payload["role"], "admin")
+        self.assertEqual(payload["locationIds"], ["loc_alpha_1234"])
+        self.assertEqual(payload["permissions"], dict(UNNERFED_V1_PERMISSIONS))
+        self.assertEqual(payload["scopesAssignedToOnly"], [])
+        self.assertNotIn("campaigns.readonly", payload["scopes"])
+        self.assertNotIn("workflows.readonly", payload["scopes"])
+        self.assertIn("workflows.write", payload["scopes"])
+        self.assertIn("campaigns.write", payload["scopes"])
+
+        applied = execute(
+            parser().parse_args(
+                [
+                    "user-create",
+                    "--email",
+                    "newowner@example.com",
+                    "--first-name",
+                    "Jane",
+                    "--last-name",
+                    "Doe",
+                    "--location-ids",
+                    "loc_alpha_1234",
+                    "--apply",
+                    "--confirm-plan",
+                    prev["plan"]["sha256"],
+                ]
+            ),
+            backend_factory=lambda company_id=None: bclient,
+        )
+        self.assertEqual(applied["mode"], "applied")
+        self.assertTrue(applied["verified"])
+        self.assertFalse(applied["alias_fallback_used"])
+        self.assertEqual(applied["email"], "newowner@example.com")
+        self.assertEqual(applied["assigned_data_only_restrictions"], [])
+        self.assertEqual(applied["missing_critical_v2_scopes"], [])
+        # Verify GET /users/{id} and GET /users/permissions were both called for readback
+        created_uid = applied["user_id"]
+        self.assertTrue(
+            any(m == "GET" and p == f"/users/{created_uid}" for m, p, _, _ in bclient.requests_log)
+        )
+        self.assertTrue(
+            any(
+                m == "GET" and p == "/users/permissions" and (q or {}).get("userId") == created_uid
+                for m, p, _, q in bclient.requests_log
+            )
+        )
+
+        # 2. Alias fallback with configurable --alias-tag (default 'ghl' and custom 'subaccount')
+        bclient.conflict_emails.add("crossagency@example.com")
+        fb_prev = execute(
+            parser().parse_args(
+                [
+                    "user-create",
+                    "--email",
+                    "crossagency@example.com",
+                    "--first-name",
+                    "Alex",
+                    "--last-name",
+                    "Smith",
+                    "--location-ids",
+                    "loc_alpha_1234",
+                    "--allow-alias-fallback",
+                    "--alias-tag",
+                    "subaccount",
+                ]
+            ),
+            backend_factory=lambda company_id=None: bclient,
+        )
+        self.assertEqual(fb_prev["plan"]["alias_fallback_email"], "crossagency+subaccount@example.com")
+        fb_app = execute(
+            parser().parse_args(
+                [
+                    "user-create",
+                    "--email",
+                    "crossagency@example.com",
+                    "--first-name",
+                    "Alex",
+                    "--last-name",
+                    "Smith",
+                    "--location-ids",
+                    "loc_alpha_1234",
+                    "--allow-alias-fallback",
+                    "--alias-tag",
+                    "subaccount",
+                    "--apply",
+                    "--confirm-plan",
+                    fb_prev["plan"]["sha256"],
+                ]
+            ),
+            backend_factory=lambda company_id=None: bclient,
+        )
+        self.assertTrue(fb_app["verified"])
+        self.assertTrue(fb_app["alias_fallback_used"])
+        self.assertEqual(fb_app["email"], "crossagency+subaccount@example.com")
+
+        # 3. Fail closed on existing non-Account/Admin user
+        bclient.users["usr_agency_admin_01"] = {
+            "id": "usr_agency_admin_01",
+            "name": "Agency Boss",
+            "email": "boss@example.com",
+            "roles": {"type": "agency", "role": "admin", "locationIds": []},
+            "permissions": dict(UNNERFED_V1_PERMISSIONS),
+            "scopes": [],
+        }
+        with self.assertRaises(HighLevelError) as ctx_role:
+            execute(
+                parser().parse_args(
+                    [
+                        "user-create",
+                        "--email",
+                        "boss@example.com",
+                        "--first-name",
+                        "Agency",
+                        "--last-name",
+                        "Boss",
+                        "--location-ids",
+                        "loc_alpha_1234",
+                        "--attach-if-exists",
+                    ]
+                ),
+                backend_factory=lambda company_id=None: bclient,
+            )
+        self.assertIn("non-Account/Admin", str(ctx_role.exception))
+
+        # 4. Fail closed on ambiguous existing email match
+        bclient.users["usr_dup_01"] = {
+            "id": "usr_dup_01",
+            "name": "Dup One",
+            "email": "dup@example.com",
+            "roles": {"type": "account", "role": "admin", "locationIds": ["loc_alpha_1234"]},
+            "permissions": dict(UNNERFED_V1_PERMISSIONS),
+            "scopes": [],
+        }
+        bclient.users["usr_dup_02"] = {
+            "id": "usr_dup_02",
+            "name": "Dup Two",
+            "email": "dup@example.com",
+            "roles": {"type": "account", "role": "admin", "locationIds": ["loc_alpha_1234"]},
+            "permissions": dict(UNNERFED_V1_PERMISSIONS),
+            "scopes": [],
+        }
+        with self.assertRaises(HighLevelError) as ctx_dup:
+            execute(
+                parser().parse_args(
+                    [
+                        "user-create",
+                        "--email",
+                        "dup@example.com",
+                        "--first-name",
+                        "Dup",
+                        "--last-name",
+                        "User",
+                        "--location-ids",
+                        "loc_alpha_1234",
+                        "--attach-if-exists",
+                    ]
+                ),
+                backend_factory=lambda company_id=None: bclient,
+            )
+        self.assertIn("Ambiguous", str(ctx_dup.exception))
+
+    def test_location_provision_pipeline_no_first_last_name_duplicate_stripe_guard_and_failure_context(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.json"
+            with patch.dict(os.environ, {"GHL_CONFIG_FILE": str(cfg_path)}, clear=False):
+                # 1. Exact-name collision fails closed before any write
+                bclient = FakeBackendClient()
+                bclient.new_location_initial_saas_mode = "not_activated"
+                bclient.new_location_initial_stripe_customer_id = None
+                with self.assertRaises(HighLevelError) as ctx_col:
+                    execute(
+                        parser().parse_args(
+                            [
+                                "location-provision",
+                                "--name",
+                                "Alpha Subaccount",
+                                "--email",
+                                "client@example.com",
+                            ]
+                        ),
+                        backend_factory=lambda company_id=None: bclient,
+                    )
+                self.assertIn("already exists", str(ctx_col.exception))
+
+                # 2. Full happy-path blank provision with Stripe hold, new Account/Admin user, 5-layer un-nerf, and PIT saved to profile
+                prov_args = [
+                    "location-provision",
+                    "--name",
+                    "Blank Client Co",
+                    "--email",
+                    "billing@example.com",
+                    "--country",
+                    "United States",
+                    "--timezone",
+                    "America/New_York",
+                    "--owner-email",
+                    "owner@example.com",
+                    "--owner-first-name",
+                    "Jane",
+                    "--owner-last-name",
+                    "Owner",
+                    "--create-pit",
+                    "--pit-name",
+                    "Blank Client PIT",
+                    "--save-profile",
+                    "blank-client",
+                    "--set-default-profile",
+                ]
+                prev = execute(
+                    parser().parse_args(prov_args),
+                    backend_factory=lambda company_id=None: bclient,
+                )
+                self.assertEqual(prev["mode"], "preview")
+                self.assertEqual(prev["writes_sent"], 0)
+                loc_payload = prev["plan"]["location_create_request"]["payload"]
+                self.assertNotIn("firstName", loc_payload)
+                self.assertNotIn("lastName", loc_payload)
+                self.assertEqual(loc_payload["country"], "US")
+
+                app = execute(
+                    parser().parse_args(prov_args + ["--apply", "--confirm-plan", prev["plan"]["sha256"]]),
+                    backend_factory=lambda company_id=None: bclient,
+                )
+                self.assertEqual(app["mode"], "applied")
+                self.assertTrue(app["verified"])
+                self.assertTrue(app["full_unnerf_verified"])
+                new_lid = app["location_id"]
+                self.assertEqual(bclient.enable_saas_calls.get(new_lid), 1)
+                self.assertEqual(app["hold"]["action"], "enabled_saas_hold")
+                self.assertEqual(app["owner_user"]["email"], "owner@example.com")
+                self.assertTrue(app["pit"]["verified"])
+                self.assertEqual(app["pit"]["profile_saved"]["profile"], "blank-client")
+                self.assertTrue(app["readback"]["location_permissions_healthy"])
+                self.assertTrue(app["readback"]["user_scopes_healthy"])
+                self.assertTrue(app["readback"]["dashboards_healthy"])
+                self.assertTrue(app["readback"]["custom_smtp_unlocked"])
+                self.assertTrue(app["readback"]["rebilling_healthy"])
+
+                # Verify POST /locations/ request strictly omitted firstName and lastName
+                post_locs = [b for m, p, b, _ in bclient.requests_log if m == "POST" and p == "/locations/"]
+                self.assertEqual(len(post_locs), 1)
+                self.assertNotIn("firstName", post_locs[0])
+                self.assertNotIn("lastName", post_locs[0])
+
+                # 3. Duplicate-Stripe customer guard: if location already has setup_pending / stripeCustomerId, NEVER call enable-saas
+                bclient_dup = FakeBackendClient()
+                bclient_dup.new_location_initial_saas_mode = "setup_pending"
+                bclient_dup.new_location_initial_stripe_customer_id = "cus_existing_999"
+                dup_args = [
+                    "location-provision",
+                    "--name",
+                    "Preheld Client Co",
+                    "--email",
+                    "preheld@example.com",
+                    "--owner-email",
+                    "member@example.com",
+                ]
+                dup_prev = execute(
+                    parser().parse_args(dup_args),
+                    backend_factory=lambda company_id=None: bclient_dup,
+                )
+                self.assertEqual(dup_prev["plan"]["owner_user"]["mode"], "attach_and_unnerf_existing")
+                dup_app = execute(
+                    parser().parse_args(dup_args + ["--apply", "--confirm-plan", dup_prev["plan"]["sha256"]]),
+                    backend_factory=lambda company_id=None: bclient_dup,
+                )
+                self.assertTrue(dup_app["verified"])
+                self.assertEqual(dup_app["hold"]["action"], "reused_existing_stripe_customer")
+                self.assertEqual(bclient_dup.enable_saas_calls, {})
+
+                # 4. --no-hold skips enable-saas cleanly and leaves saasMode=not_activated
+                bclient_nh = FakeBackendClient()
+                bclient_nh.new_location_initial_saas_mode = "not_activated"
+                bclient_nh.new_location_initial_stripe_customer_id = None
+                nh_args = [
+                    "location-provision",
+                    "--name",
+                    "House Workspace",
+                    "--email",
+                    "house@example.com",
+                    "--no-hold",
+                ]
+                nh_prev = execute(
+                    parser().parse_args(nh_args),
+                    backend_factory=lambda company_id=None: bclient_nh,
+                )
+                nh_app = execute(
+                    parser().parse_args(nh_args + ["--apply", "--confirm-plan", nh_prev["plan"]["sha256"]]),
+                    backend_factory=lambda company_id=None: bclient_nh,
+                )
+                self.assertTrue(nh_app["verified"])
+                self.assertEqual(nh_app["hold"]["action"], "skipped")
+                self.assertEqual(bclient_nh.enable_saas_calls, {})
+                self.assertFalse(nh_app["readback"]["hold_pending"])
+
+                # 5. Mid-pipeline failure attaches structured completed_steps & location_id
+                bclient_fail = FakeBackendClient()
+                bclient_fail.new_location_initial_saas_mode = "not_activated"
+                bclient_fail.new_location_initial_stripe_customer_id = None
+                bclient_fail.fail_on_route[("POST", "/marketplace/private-integration/location/")] = (
+                    "Simulated PIT mint failure"
+                )
+                fail_args = [
+                    "location-provision",
+                    "--name",
+                    "Failing Mid Pipeline Co",
+                    "--email",
+                    "fail@example.com",
+                    "--no-hold",
+                    "--create-pit",
+                ]
+                fail_prev = execute(
+                    parser().parse_args(fail_args),
+                    backend_factory=lambda company_id=None: bclient_fail,
+                )
+                with self.assertRaises(HighLevelError) as ctx_fail:
+                    execute(
+                        parser().parse_args(fail_args + ["--apply", "--confirm-plan", fail_prev["plan"]["sha256"]]),
+                        backend_factory=lambda company_id=None: bclient_fail,
+                    )
+                exc = ctx_fail.exception
+                self.assertTrue(hasattr(exc, "location_id"))
+                self.assertTrue(getattr(exc, "location_id").startswith("loc_cloned_"))
+                self.assertTrue(hasattr(exc, "completed_steps"))
+                steps = getattr(exc, "completed_steps")
+                self.assertTrue(any(s.startswith("create_location:") for s in steps))
+                self.assertTrue(any(s.startswith("full_5_layer_unnerf:") for s in steps))
+
+    def test_rebilling_exclusion_guard_all_locations_default_hold_pending_and_saas_hold_release(self) -> None:
+        from legends_gohighlevel.api import load_agency_config
+
+        # 1. agency.json excluded_rebilling_location_ids + env merge
+        with tempfile.TemporaryDirectory() as tmp:
+            ag_cfg = Path(tmp) / "agency.json"
+            ag_cfg.write_text(
+                json.dumps(
+                    {
+                        "company_id": "cmp_test_1234",
+                        "excluded_rebilling_location_ids": ["loc_house_0001"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with patch.dict(
+                os.environ,
+                {
+                    "GHL_AGENCY_CONFIG": str(ag_cfg),
+                    "GHL_EXCLUDED_REBILLING_LOCATION_IDS": "loc_house_0002",
+                },
+                clear=False,
+            ):
+                loaded = load_agency_config()
+                self.assertEqual(
+                    loaded["excluded_rebilling_location_ids"],
+                    ["loc_house_0001", "loc_house_0002"],
+                )
+
+        # 2. Setup 2 locations: loc_alpha_1234 (setup_pending / REBILLING) and loc_house_0001 (not_activated)
+        bclient = FakeBackendClient()
+        bclient.location_metadata["loc_alpha_1234"]["paymentPendingReason"] = "REBILLING"
+        bclient.locations["loc_alpha_1234"]["settings"]["saasSettings"]["saasPlanId"] = "plan_keep_me"
+        bclient.locations["loc_house_0001"] = {
+            "id": "loc_house_0001",
+            "_id": "loc_house_0001",
+            "name": "Internal House Account",
+            "email": "house@example.com",
+            "companyId": bclient.company_id,
+            "settings": {
+                "saasSettings": {
+                    "saasMode": "not_activated",
+                    "twilioRebilling": {"enabled": False, "markup": 5},
+                    "mailgunRebilling": {"enabled": False, "markup": 5},
+                }
+            },
+            "reseller": {"active": True},
+            "permissions": dict(UNNERFED_LOCATION_PERMISSIONS),
+        }
+        bclient.location_metadata["loc_house_0001"] = {
+            "locationId": "loc_house_0001",
+            "companyId": bclient.company_id,
+            "saasMode": "not_activated",
+            "paymentPendingReason": None,
+            "twilioRebilling": {"enabled": False, "markup": 5},
+            "mailgunRebilling": {"enabled": False, "markup": 5},
+        }
+        bclient.saas_billing_v2["loc_house_0001"] = {
+            k: {"enabled": False, "optIn": True, "markup": 5}
+            for k in SAAS_BILLING_V2_KEYS
+        }
+
+        # 3. rebilling-status explicitly flags hold_pending: true for setup_pending / REBILLING
+        st = execute(
+            parser().parse_args(["rebilling-status", "--all-locations"]),
+            backend_factory=lambda company_id=None: bclient,
+        )
+        self.assertEqual(st["hold_pending_count"], 1)
+        self.assertEqual(st["hold_pending_location_ids"], ["loc_alpha_1234"])
+        by_id = {loc["location_id"]: loc for loc in st["locations"]}
+        self.assertTrue(by_id["loc_alpha_1234"]["hold_pending"])
+        self.assertEqual(by_id["loc_alpha_1234"]["payment_pending_reason"], "REBILLING")
+        self.assertFalse(by_id["loc_house_0001"]["hold_pending"])
+
+        # 4. rebilling-sync --all-locations defaults enable_hold_if_needed=False unless --enable-hold is explicitly passed
+        rs_default = execute(
+            parser().parse_args(["rebilling-sync", "--all-locations", "--markup", "5"]),
+            backend_factory=lambda company_id=None: bclient,
+        )
+        self.assertFalse(rs_default["plan"]["enable_hold_if_needed"])
+        house_target = next(t for t in rs_default["plan"]["targets"] if t["location_id"] == "loc_house_0001")
+        self.assertIsNone(house_target["requests"]["enable_saas"])
+
+        # 5. With --enable-hold AND exclusion (via excluded_rebilling_location_ids or --exclude-location-ids), house location is skipped cleanly
+        bclient.excluded_rebilling_location_ids = ["loc_house_0001"]
+        rs_en = execute(
+            parser().parse_args(["rebilling-sync", "--all-locations", "--markup", "5", "--enable-hold"]),
+            backend_factory=lambda company_id=None: bclient,
+        )
+        self.assertTrue(rs_en["plan"]["enable_hold_if_needed"])
+        self.assertIn("loc_house_0001", rs_en["plan"]["excluded_location_ids"])
+        house_excl = next(t for t in rs_en["plan"]["targets"] if t["location_id"] == "loc_house_0001")
+        self.assertTrue(house_excl["excluded"])
+        self.assertIsNone(house_excl["requests"])
+
+        rs_en_app = execute(
+            parser().parse_args(
+                [
+                    "rebilling-sync",
+                    "--all-locations",
+                    "--markup",
+                    "5",
+                    "--enable-hold",
+                    "--apply",
+                    "--confirm-plan",
+                    rs_en["plan"]["sha256"],
+                ]
+            ),
+            backend_factory=lambda company_id=None: bclient,
+        )
+        self.assertTrue(rs_en_app["verified"])
+        self.assertIn("loc_house_0001", rs_en_app["skipped_excluded_locations"])
+        self.assertEqual(bclient.enable_saas_calls, {})
+
+        # 6. location-full-unnerf respects --no-hold and --exclude-location-ids
+        fu_prev = execute(
+            parser().parse_args(
+                [
+                    "location-full-unnerf",
+                    "--location-id",
+                    "loc_house_0001",
+                    "--no-hold",
+                    "--exclude-location-ids",
+                    "loc_house_0001",
+                ]
+            ),
+            backend_factory=lambda company_id=None: bclient,
+        )
+        self.assertTrue(fu_prev["plan"]["no_hold"])
+        self.assertEqual(fu_prev["plan"]["excluded_rebilling_location_ids"], ["loc_house_0001"])
+
+        # 7. saas-hold-release reverts setup_pending -> not_activated (paymentPendingReason: null) while preserving existing settings.saasSettings fields
+        rel_prev = execute(
+            parser().parse_args(["saas-hold-release", "--location-id", "loc_alpha_1234"]),
+            backend_factory=lambda company_id=None: bclient,
+        )
+        self.assertEqual(rel_prev["mode"], "preview")
+        self.assertEqual(rel_prev["writes_sent"], 0)
+        rel_loc_payload = rel_prev["plan"]["targets"][0]["requests"]["location_saas_settings"]["payload"]
+        self.assertEqual(rel_loc_payload["settings"]["saasSettings"]["saasMode"], "not_activated")
+        self.assertIsNone(rel_loc_payload["settings"]["saasSettings"]["paymentPendingReason"])
+        # Existing settings.saasSettings fields preserved!
+        self.assertEqual(rel_loc_payload["settings"]["saasSettings"]["stripeCustomerId"], "cus_test_123")
+        self.assertEqual(rel_loc_payload["settings"]["saasSettings"]["saasPlanId"], "plan_keep_me")
+
+        rel_app = execute(
+            parser().parse_args(
+                [
+                    "saas-hold-release",
+                    "--location-id",
+                    "loc_alpha_1234",
+                    "--apply",
+                    "--confirm-plan",
+                    rel_prev["plan"]["sha256"],
+                ]
+            ),
+            backend_factory=lambda company_id=None: bclient,
+        )
+        self.assertEqual(rel_app["mode"], "applied")
+        self.assertTrue(rel_app["verified"])
+        self.assertEqual(rel_app["results"][0]["location_saas_mode"], "not_activated")
+        self.assertEqual(rel_app["results"][0]["metadata_saas_mode"], "not_activated")
+        self.assertIsNone(rel_app["results"][0]["payment_pending_reason"])
+        self.assertFalse(rel_app["results"][0]["hold_pending"])
+
+        # Confirm rebilling-status now reports hold_pending: False
+        st_after = execute(
+            parser().parse_args(["rebilling-status", "--location-id", "loc_alpha_1234"]),
+            backend_factory=lambda company_id=None: bclient,
+        )
+        self.assertEqual(st_after["hold_pending_count"], 0)
+        self.assertFalse(st_after["locations"][0]["hold_pending"])
+
+        # 8. saas-hold-release fails closed if location is activated (paying client)
+        bclient.locations["loc_alpha_1234"]["settings"]["saasSettings"]["saasMode"] = "activated"
+        with self.assertRaises(HighLevelError) as ctx_act:
+            execute(
+                parser().parse_args(["saas-hold-release", "--location-id", "loc_alpha_1234"]),
+                backend_factory=lambda company_id=None: bclient,
+            )
+        self.assertIn("activated", str(ctx_act.exception))
+
+    def test_routes_json_validity_and_resources_discovery(self) -> None:
+        from legends_gohighlevel.cli import resolve_resources
+
+        res = resolve_resources()
+        self.assertTrue(res["ok"])
+        routes_path = Path(res["routes"])
+        self.assertTrue(routes_path.is_file())
+        data = json.loads(routes_path.read_text(encoding="utf-8"))
+        self.assertEqual(data["schema"], "legends.routes/v1")
+        self.assertEqual(data["module"], "legends-gohighlevel")
+        self.assertIn("official_api_v2", data["planes"])
+        self.assertIn("workflows_api_v3", data["planes"])
+        self.assertIn("internal_backend", data["planes"])
+        self.assertEqual(data["planes"]["official_api_v2"]["version_header"], "2021-07-28")
+        self.assertEqual(data["planes"]["workflows_api_v3"]["version_header"], "v3")
+
+        routes = data["routes"]
+        self.assertGreaterEqual(len(routes), 25)
+        planes_seen = set()
+        commands_seen = set()
+        for entry in routes:
+            for key in ("plane", "version", "methods", "path", "mutability", "commands", "cost_tag", "notes"):
+                self.assertIn(key, entry)
+            planes_seen.add(entry["plane"])
+            commands_seen.update(entry["commands"])
+        self.assertEqual(planes_seen, {"official_api_v2", "workflows_api_v3", "internal_backend"})
+        for expected_cmd in ("user-create", "location-provision", "saas-hold-release", "rebilling-sync", "workflow-step-types"):
+            self.assertIn(expected_cmd, commands_seen)
 
 
 if __name__ == "__main__":

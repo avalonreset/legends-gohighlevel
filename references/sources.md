@@ -1,6 +1,6 @@
 # Source ledger
 
-Reviewed 2026-10-31 against official GoHighLevel (HighLevel / LeadConnector) documentation, the October 2026 Developer Wave / LevelUp 2026 Summit releases, and live API v2, API v3, and internal backend verification. These links support provider behavior; module-specific guarantees are supported by implementation and tests.
+Reviewed 2026-11-28 against official GoHighLevel (HighLevel / LeadConnector) documentation, the Official API v2 (`2021-07-28`) and Workflows API v3 (`v3`) portals, and live internal backend (`backend.leadconnectorhq.com`) contract verification. These links support provider behavior; module-specific guarantees are supported by implementation and tests.
 
 | Source | Claims covered | Used by |
 |---|---|---|

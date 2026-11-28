@@ -14,18 +14,21 @@ from .agency import (
     apply_location_batch_clone_plan,
     apply_location_create_plan,
     apply_location_full_unnerf_plan,
+    apply_location_provision_plan,
     apply_location_rebrand_plan,
     apply_location_rename_plan,
     apply_location_unnerf_plan,
     apply_pit_create_plan,
     apply_pit_delete_plan,
     apply_rebilling_sync_plan,
+    apply_saas_hold_release_plan,
     apply_smtp_unlock_plan,
     apply_snapshot_create_plan,
     apply_snapshot_push_plan,
     apply_snapshot_refresh_plan,
     apply_snapshot_share_link_plan,
     apply_unlock_dashboards_plan,
+    apply_user_create_plan,
     apply_user_sync_locations_plan,
     apply_user_unnerf_plan,
     apply_workflow_bulk_status_plan,
@@ -49,18 +52,21 @@ from .agency import (
     make_location_batch_clone_plan,
     make_location_create_plan,
     make_location_full_unnerf_plan,
+    make_location_provision_plan,
     make_location_rebrand_plan,
     make_location_rename_plan,
     make_location_unnerf_plan,
     make_pit_create_plan,
     make_pit_delete_plan,
     make_rebilling_sync_plan,
+    make_saas_hold_release_plan,
     make_smtp_unlock_plan,
     make_snapshot_create_plan,
     make_snapshot_push_plan,
     make_snapshot_refresh_plan,
     make_snapshot_share_link_plan,
     make_unlock_dashboards_plan,
+    make_user_create_plan,
     make_user_sync_locations_plan,
     make_user_unnerf_plan,
     make_workflow_bulk_status_plan,
@@ -186,6 +192,7 @@ def resolve_resources(anchor: Path | None = None) -> dict:
         "wiki_index": root / "wiki" / "index.md",
         "knowledge_pack": root / "knowledge" / "gohighlevel" / "pack.json",
         "sources": root / "references" / "sources.md",
+        "routes": root / "routes.json",
     }
     complete = all(v.is_file() for v in candidates.values())
     return {
@@ -196,6 +203,7 @@ def resolve_resources(anchor: Path | None = None) -> dict:
         "root": str(root),
         "recipe": str(candidates["agent_recipe"]),
         "pack_manifest": str(candidates["knowledge_pack"]),
+        "routes": str(candidates["routes"]),
         "complete": complete,
         "paths": {k: str(v) for k, v in candidates.items() if v.exists()},
     }
@@ -409,6 +417,22 @@ def parser() -> argparse.ArgumentParser:
     u_unnerf.add_argument("--confirm-user")
     u_unnerf.add_argument("--confirm-plan", help="SHA-256 from the reviewed preview.")
 
+    u_create = sub.add_parser("user-create", help="Preview or apply creating an un-nerfed Account/Admin user via POST /users/ on backend.leadconnectorhq.com.")
+    u_create.add_argument("--email", required=True)
+    u_create.add_argument("--first-name")
+    u_create.add_argument("--last-name")
+    u_create.add_argument("--name")
+    u_create.add_argument("--location-id", help="Single locationId to assign (merged with --location-ids).")
+    u_create.add_argument("--location-ids", help="Comma-separated list of locationIds to assign.")
+    u_create.add_argument("--type", dest="user_type", choices=["account", "agency"], default="account")
+    u_create.add_argument("--role", choices=["admin", "user"], default="admin")
+    u_create.add_argument("--allow-alias-fallback", action="store_true", help="Retry with local+<alias-tag>@domain if primary email hits cross-agency uniqueness conflict.")
+    u_create.add_argument("--alias-tag", default="ghl", help="Configurable plus-alias tag used with --allow-alias-fallback (default: ghl).")
+    u_create.add_argument("--attach-if-exists", action="store_true", help="Attach locationIds and un-nerf if an Account/Admin user with this email already exists.")
+    u_create.add_argument("--company-id")
+    u_create.add_argument("--apply", action="store_true")
+    u_create.add_argument("--confirm-plan", help="SHA-256 from the reviewed preview.")
+
     smtp_stat = sub.add_parser("smtp-status", help="Inspect live Custom SMTP (Add Service / blockAddSmtp) status on one or all locations.")
     smtp_stat.add_argument("--location-id")
     smtp_stat.add_argument("--all-locations", action="store_true")
@@ -438,14 +462,25 @@ def parser() -> argparse.ArgumentParser:
     reb_stat.add_argument("--all-locations", action="store_true")
     reb_stat.add_argument("--company-id")
     reb_stat.add_argument("--markup", type=int, default=5)
+    reb_stat.add_argument("--exclude-location-ids", help="Comma-separated location IDs to flag as excluded from rebilling holds (merged with agency.json excluded_rebilling_location_ids).")
 
     reb_sync = sub.add_parser("rebilling-sync", help="Preview or apply live 4-store rebilling synchronization across one or all locations.")
     reb_sync.add_argument("--location-id")
     reb_sync.add_argument("--all-locations", action="store_true")
     reb_sync.add_argument("--company-id")
     reb_sync.add_argument("--markup", type=int, default=5)
+    reb_sync.add_argument("--no-hold", action="store_true", help="Sync markups without enabling Stripe SaaS rebilling holds on not_activated locations.")
+    reb_sync.add_argument("--enable-hold", action="store_true", help="Explicitly enable Stripe SaaS rebilling holds on non-excluded not_activated locations (required when --all-locations is used).")
+    reb_sync.add_argument("--exclude-location-ids", help="Comma-separated location IDs excluded from rebilling sync and Stripe SaaS holds (merged with agency.json excluded_rebilling_location_ids).")
     reb_sync.add_argument("--apply", action="store_true")
     reb_sync.add_argument("--confirm-plan", help="SHA-256 from the reviewed preview.")
+
+    saas_rel = sub.add_parser("saas-hold-release", help="Preview or apply releasing a pending Stripe SaaS rebilling hold (setup_pending -> not_activated, paymentPendingReason: null) with readback verification.")
+    saas_rel.add_argument("--location-id")
+    saas_rel.add_argument("--location-ids", help="Comma-separated list of locationIds.")
+    saas_rel.add_argument("--company-id")
+    saas_rel.add_argument("--apply", action="store_true")
+    saas_rel.add_argument("--confirm-plan", help="SHA-256 from the reviewed preview.")
 
     pit_ls = sub.add_parser("pit-list", help="List Private Integration Tokens configured on a sub-account via backend.leadconnectorhq.com.")
     pit_ls.add_argument("--location-id", required=True)
@@ -519,6 +554,8 @@ def parser() -> argparse.ArgumentParser:
     loc_full.add_argument("--email")
     loc_full.add_argument("--company-id")
     loc_full.add_argument("--markup", type=int, default=5)
+    loc_full.add_argument("--no-hold", action="store_true", help="Skip Stripe SaaS rebilling hold activation during Layer 5 rebilling sync.")
+    loc_full.add_argument("--exclude-location-ids", help="Comma-separated location IDs excluded from rebilling holds/sync (merged with agency.json excluded_rebilling_location_ids).")
     loc_full.add_argument("--apply", action="store_true")
     loc_full.add_argument("--confirm-plan", help="SHA-256 from the reviewed preview.")
 
@@ -673,14 +710,46 @@ def parser() -> argparse.ArgumentParser:
     loc_cr.add_argument("--apply", action="store_true")
     loc_cr.add_argument("--confirm-plan", help="SHA-256 from the reviewed preview.")
 
-    loc_bclone = sub.add_parser("location-batch-clone", help="1-command multi-sub-account batch cloner: creates N sub-accounts, pushes a V2 snapshot in 1 batch, drafts all workflows, runs 5-layer governance un-nerf + Stripe hold, and audits all clones.")
+    loc_prov = sub.add_parser("location-provision", help="1-command preview-first blank sub-account provisioning: POST /locations/ (no firstName/lastName) -> optional Stripe hold -> Account/Admin user -> 5-layer un-nerf -> optional PIT -> multi-layer readback.")
+    loc_prov.add_argument("--name", required=True)
+    loc_prov.add_argument("--from-location-id", help="Inherit country, timezone, and contact defaults from an existing sub-account.")
+    loc_prov.add_argument("--email")
+    loc_prov.add_argument("--phone")
+    loc_prov.add_argument("--website")
+    loc_prov.add_argument("--address")
+    loc_prov.add_argument("--city")
+    loc_prov.add_argument("--state")
+    loc_prov.add_argument("--postal-code")
+    loc_prov.add_argument("--country")
+    loc_prov.add_argument("--timezone")
+    loc_prov.add_argument("--owner-email", help="Account/Admin user email to create or attach and un-nerf.")
+    loc_prov.add_argument("--owner-first-name", help="Account/Admin user first name (for new users).")
+    loc_prov.add_argument("--owner-last-name", help="Account/Admin user last name (for new users).")
+    loc_prov.add_argument("--owner-name", help="Account/Admin user full name (alternative to first/last name).")
+    loc_prov.add_argument("--allow-alias-fallback", action="store_true", help="Retry owner user creation with local+<alias-tag>@domain on cross-agency email conflict.")
+    loc_prov.add_argument("--alias-tag", default="ghl", help="Configurable plus-alias tag used with --allow-alias-fallback (default: ghl).")
+    loc_prov.add_argument("--no-hold", action="store_true", help="Skip Stripe SaaS rebilling hold (keep saasMode=not_activated).")
+    loc_prov.add_argument("--exclude-location-ids", help="Comma-separated location IDs excluded from rebilling holds/sync (merged with agency.json excluded_rebilling_location_ids).")
+    loc_prov.add_argument("--markup", type=int, default=5)
+    loc_prov.add_argument("--create-pit", action="store_true", help="Mint a 180-scope Private Integration Token on the provisioned sub-account.")
+    loc_prov.add_argument("--pit-name", help="Name for the minted Private Integration Token.")
+    loc_prov.add_argument("--pit-description", default="", help="Description for the minted Private Integration Token.")
+    loc_prov.add_argument("--save-profile", help="Save the minted PIT into ~/.config/legends-gohighlevel/config.json under this profile name.")
+    loc_prov.add_argument("--set-default-profile", action="store_true", help="Set --save-profile as the default sub-account profile.")
+    loc_prov.add_argument("--company-id")
+    loc_prov.add_argument("--apply", action="store_true")
+    loc_prov.add_argument("--confirm-plan", help="SHA-256 from the reviewed preview.")
+
+    loc_bclone = sub.add_parser("location-batch-clone", help="1-command multi-sub-account batch cloner: creates N sub-accounts, pushes a V2 snapshot in 1 batch, drafts all workflows, runs 5-layer governance un-nerf + optional Stripe hold, and audits all clones.")
     loc_bclone.add_argument("--source-location-id", required=True)
     loc_bclone.add_argument("--names", required=True, help="Comma-separated list of target sub-account names to provision and clone.")
     loc_bclone.add_argument("--snapshot-id", help="Existing V2 snapshot ID to push (if omitted, creates a fresh snapshot from --source-location-id).")
-    loc_bclone.add_argument("--assign-email", help="Assign all cloned sub-accounts to this user email (plus +hubpro alias).")
+    loc_bclone.add_argument("--assign-email", help="Assign all cloned sub-accounts to this user email (plus plus-alias siblings).")
     loc_bclone.add_argument("--assign-user-id", help="Assign all cloned sub-accounts to this user ID.")
     loc_bclone.add_argument("--keep-workflow-status", action="store_true", help="Do not bulk-switch cloned workflows to draft.")
     loc_bclone.add_argument("--skip-unnerf", action="store_true", help="Skip the 5-layer governance un-nerf and Stripe rebilling hold step.")
+    loc_bclone.add_argument("--no-hold", action="store_true", help="Skip Stripe SaaS rebilling hold activation during Layer 5 rebilling sync.")
+    loc_bclone.add_argument("--exclude-location-ids", help="Comma-separated location IDs excluded from rebilling holds/sync (merged with agency.json excluded_rebilling_location_ids).")
     loc_bclone.add_argument("--create-pits", action="store_true", help="Automatically mint a 180-scope Private Integration Token on each cloned sub-account.")
     loc_bclone.add_argument("--markup", type=int, default=5)
     loc_bclone.add_argument("--timeout-seconds", type=int, default=180)
@@ -1132,6 +1201,7 @@ def execute(args, client_factory=Client, backend_factory=BackendClient) -> dict:
     if args.command in {
         "agency-locations",
         "location-create",
+        "location-provision",
         "location-batch-clone",
         "location-rebrand",
         "location-rename",
@@ -1140,6 +1210,7 @@ def execute(args, client_factory=Client, backend_factory=BackendClient) -> dict:
         "location-clone-audit",
         "agency-users",
         "user-inspect",
+        "user-create",
         "user-sync-locations",
         "user-unnerf",
         "smtp-status",
@@ -1148,6 +1219,7 @@ def execute(args, client_factory=Client, backend_factory=BackendClient) -> dict:
         "unlock-dashboards",
         "rebilling-status",
         "rebilling-sync",
+        "saas-hold-release",
         "pit-list",
         "pit-create",
         "pit-delete",
@@ -1182,11 +1254,14 @@ def execute(args, client_factory=Client, backend_factory=BackendClient) -> dict:
             "unlock-dashboards",
             "smtp-unlock",
             "location-create",
+            "location-provision",
             "location-batch-clone",
             "location-rebrand",
             "location-unnerf",
             "location-full-unnerf",
+            "user-create",
             "rebilling-sync",
+            "saas-hold-release",
             "pit-create",
             "pit-delete",
             "workflow-bulk-status",
@@ -1283,6 +1358,36 @@ def execute(args, client_factory=Client, backend_factory=BackendClient) -> dict:
                 confirm_user=args.confirm_user,
                 confirm_plan=args.confirm_plan,
             )
+        if args.command == "user-create":
+            loc_list = (
+                [x.strip() for x in args.location_ids.split(",") if x.strip()]
+                if args.location_ids
+                else []
+            )
+            if args.location_id and args.location_id.strip():
+                if args.location_id.strip() not in loc_list:
+                    loc_list.append(args.location_id.strip())
+            plan = make_user_create_plan(
+                backend,
+                email=args.email,
+                first_name=args.first_name,
+                last_name=args.last_name,
+                name=args.name,
+                location_ids=loc_list or None,
+                user_type=args.user_type,
+                role=args.role,
+                allow_alias_fallback=bool(args.allow_alias_fallback),
+                alias_tag=args.alias_tag,
+                attach_if_exists=bool(args.attach_if_exists),
+                company_id=args.company_id,
+            )
+            if not args.apply:
+                return {"mode": "preview", "plan": plan, "writes_sent": 0}
+            return apply_user_create_plan(
+                backend,
+                plan,
+                confirm_plan=args.confirm_plan,
+            )
         if args.command == "smtp-status":
             return inspect_smtp_status(
                 backend,
@@ -1326,24 +1431,58 @@ def execute(args, client_factory=Client, backend_factory=BackendClient) -> dict:
                 confirm_plan=args.confirm_plan,
             )
         if args.command == "rebilling-status":
+            excl_list = (
+                [x.strip() for x in args.exclude_location_ids.split(",") if x.strip()]
+                if args.exclude_location_ids
+                else None
+            )
             return inspect_rebilling_status(
                 backend,
                 location_id=args.location_id,
                 all_locations=args.all_locations,
                 company_id=args.company_id,
                 markup=args.markup,
+                exclude_location_ids=excl_list,
             )
         if args.command == "rebilling-sync":
+            excl_list = (
+                [x.strip() for x in args.exclude_location_ids.split(",") if x.strip()]
+                if args.exclude_location_ids
+                else None
+            )
+            enable_hold_arg: bool | None = True if args.enable_hold else (False if args.no_hold else None)
             plan = make_rebilling_sync_plan(
                 backend,
                 location_id=args.location_id,
                 all_locations=args.all_locations,
                 company_id=args.company_id,
                 markup=args.markup,
+                enable_hold_if_needed=enable_hold_arg,
+                no_hold=bool(args.no_hold),
+                exclude_location_ids=excl_list,
             )
             if not args.apply:
                 return {"mode": "preview", "plan": plan, "writes_sent": 0}
             return apply_rebilling_sync_plan(
+                backend,
+                plan,
+                confirm_plan=args.confirm_plan,
+            )
+        if args.command == "saas-hold-release":
+            loc_list = (
+                [x.strip() for x in args.location_ids.split(",") if x.strip()]
+                if args.location_ids
+                else None
+            )
+            plan = make_saas_hold_release_plan(
+                backend,
+                location_id=args.location_id,
+                location_ids=loc_list,
+                company_id=args.company_id,
+            )
+            if not args.apply:
+                return {"mode": "preview", "plan": plan, "writes_sent": 0}
+            return apply_saas_hold_release_plan(
                 backend,
                 plan,
                 confirm_plan=args.confirm_plan,
@@ -1464,6 +1603,11 @@ def execute(args, client_factory=Client, backend_factory=BackendClient) -> dict:
                 if args.location_ids
                 else None
             )
+            excl_list = (
+                [x.strip() for x in args.exclude_location_ids.split(",") if x.strip()]
+                if args.exclude_location_ids
+                else None
+            )
             plan = make_location_full_unnerf_plan(
                 backend,
                 location_id=args.location_id,
@@ -1472,6 +1616,8 @@ def execute(args, client_factory=Client, backend_factory=BackendClient) -> dict:
                 email=args.email,
                 company_id=args.company_id,
                 markup=args.markup,
+                no_hold=bool(args.no_hold),
+                exclude_location_ids=excl_list,
             )
             if not args.apply:
                 return {"mode": "preview", "plan": plan, "writes_sent": 0}
@@ -1544,8 +1690,55 @@ def execute(args, client_factory=Client, backend_factory=BackendClient) -> dict:
                 plan,
                 confirm_plan=args.confirm_plan,
             )
+        if args.command == "location-provision":
+            excl_list = (
+                [x.strip() for x in args.exclude_location_ids.split(",") if x.strip()]
+                if args.exclude_location_ids
+                else None
+            )
+            plan = make_location_provision_plan(
+                backend,
+                name=args.name,
+                from_location_id=args.from_location_id,
+                email=args.email,
+                phone=args.phone,
+                website=args.website,
+                address=args.address,
+                city=args.city,
+                state=args.state,
+                postal_code=args.postal_code,
+                country=args.country,
+                timezone=args.timezone,
+                owner_email=args.owner_email,
+                owner_first_name=args.owner_first_name,
+                owner_last_name=args.owner_last_name,
+                owner_name=args.owner_name,
+                allow_alias_fallback=bool(args.allow_alias_fallback),
+                alias_tag=args.alias_tag,
+                no_hold=bool(args.no_hold),
+                exclude_location_ids=excl_list,
+                markup=args.markup,
+                create_pit=bool(args.create_pit),
+                pit_name=args.pit_name,
+                pit_description=args.pit_description,
+                save_profile=args.save_profile,
+                set_default_profile=bool(args.set_default_profile),
+                company_id=args.company_id,
+            )
+            if not args.apply:
+                return {"mode": "preview", "plan": plan, "writes_sent": 0}
+            return apply_location_provision_plan(
+                backend,
+                plan,
+                confirm_plan=args.confirm_plan,
+            )
         if args.command == "location-batch-clone":
             target_names = [x.strip() for x in args.names.split(",") if x.strip()]
+            excl_list = (
+                [x.strip() for x in args.exclude_location_ids.split(",") if x.strip()]
+                if args.exclude_location_ids
+                else None
+            )
             plan = make_location_batch_clone_plan(
                 backend,
                 source_location_id=args.source_location_id,
@@ -1556,6 +1749,8 @@ def execute(args, client_factory=Client, backend_factory=BackendClient) -> dict:
                 draft_workflows=not bool(args.keep_workflow_status),
                 full_unnerf=not bool(args.skip_unnerf),
                 markup=args.markup,
+                no_hold=bool(args.no_hold),
+                exclude_location_ids=excl_list,
                 create_pits=bool(args.create_pits),
                 company_id=args.company_id,
             )
@@ -2166,7 +2361,12 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(result, indent=2, ensure_ascii=True))
         return 0
     except HighLevelError as exc:
-        print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
+        err_payload: dict[str, object] = {"ok": False, "error": str(exc)}
+        if hasattr(exc, "location_id") and getattr(exc, "location_id") is not None:
+            err_payload["location_id"] = getattr(exc, "location_id")
+        if hasattr(exc, "completed_steps"):
+            err_payload["completed_steps"] = list(getattr(exc, "completed_steps") or [])
+        print(json.dumps(err_payload), file=sys.stderr)
         return 1
     except (ValueError, TypeError, KeyError):
         print(

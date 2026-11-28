@@ -1,0 +1,458 @@
+{
+  "schema": "legends.routes/v1",
+  "module": "legends-gohighlevel",
+  "updated": "2026-11-28",
+  "planes": {
+    "official_api_v2": {
+      "base_url": "https://services.leadconnectorhq.com",
+      "version_header": "2021-07-28",
+      "auth": "Authorization: Bearer <GHL_PIT or GHL_ACCESS_TOKEN>",
+      "rate_limits": {
+        "burst": "100 requests per 10 seconds per resource",
+        "daily": "200,000 requests per day",
+        "headers": [
+          "X-RateLimit-Max",
+          "X-RateLimit-Remaining",
+          "X-RateLimit-Interval-Milliseconds",
+          "X-RateLimit-Limit-Daily",
+          "X-RateLimit-Daily-Remaining"
+        ]
+      },
+      "cost_model": "Zero per-call API fee; metered SMS, voice, email, and AI usage bills through sub-account wallet."
+    },
+    "workflows_api_v3": {
+      "base_url": "https://services.leadconnectorhq.com",
+      "version_header": "v3",
+      "auth": "Authorization: Bearer <GHL_PIT or GHL_ACCESS_TOKEN>",
+      "rate_limits": {
+        "burst": "100 requests per 10 seconds per resource",
+        "daily": "200,000 requests per day"
+      },
+      "beta_gate": "Per-location beta gate (HTTP 403 WORKFLOW_API_NOT_ENABLED_FOR_LOCATION when not enabled); use internal backend PUT /workflow/{locationId}/change-status for non-beta locations.",
+      "cost_model": "Zero per-call API fee."
+    },
+    "internal_backend": {
+      "base_url": "https://backend.leadconnectorhq.com",
+      "version_header": "2021-07-28",
+      "auth": "token-id: <Firebase ID Token> (via GHL_TOKEN_ID or remote headless worker_ssh; never local desktop browser profiles)",
+      "extra_headers": [
+        "channel: APP",
+        "source: WEB_USER"
+      ],
+      "stability_note": "Internal web-app agency backend; no public vendor stability SLA. Preview-first SHA-256 plan confirmation and readback verification enforced on all writes.",
+      "cost_model": "Zero per-call API fee; Stripe SaaS rebilling holds (enable-saas) create a Stripe Connect customer record unless --no-hold or excluded_rebilling_location_ids is configured."
+    }
+  },
+  "routes": [
+    {
+      "plane": "official_api_v2",
+      "version": "2021-07-28",
+      "methods": ["GET", "PUT"],
+      "path": "/locations/{locationId}",
+      "mutability": "read_write",
+      "commands": ["location", "subaccount-audit", "subaccount-update", "subaccount-rebrand"],
+      "cost_tag": "free_api",
+      "notes": "Read and preview-first update of sub-account business profile."
+    },
+    {
+      "plane": "official_api_v2",
+      "version": "2021-07-28",
+      "methods": ["GET", "POST", "PUT", "DELETE"],
+      "path": "/locations/{locationId}/customValues",
+      "mutability": "read_write",
+      "commands": ["custom-values", "custom-value-upsert", "custom-value-delete", "subaccount-rebrand"],
+      "cost_tag": "free_api",
+      "notes": "Sub-account custom value inventory and hash-locked CRUD."
+    },
+    {
+      "plane": "official_api_v2",
+      "version": "2021-07-28",
+      "methods": ["GET", "POST", "PUT", "DELETE"],
+      "path": "/locations/{locationId}/customFields",
+      "mutability": "read_write",
+      "commands": ["custom-fields", "custom-field-upsert", "custom-field-delete"],
+      "cost_tag": "free_api",
+      "notes": "Sub-account contact and opportunity custom field schema management."
+    },
+    {
+      "plane": "official_api_v2",
+      "version": "2021-07-28",
+      "methods": ["GET", "POST", "PUT", "DELETE"],
+      "path": "/locations/{locationId}/tags",
+      "mutability": "read_write",
+      "commands": ["tags", "tag-upsert", "tag-delete"],
+      "cost_tag": "free_api",
+      "notes": "Sub-account tag catalog management."
+    },
+    {
+      "plane": "official_api_v2",
+      "version": "2021-07-28",
+      "methods": ["GET"],
+      "path": "/users/",
+      "mutability": "read",
+      "commands": ["subaccount-users"],
+      "cost_tag": "free_api",
+      "notes": "List sub-account users via Official API v2 (read-only on Client)."
+    },
+    {
+      "plane": "official_api_v2",
+      "version": "2021-07-28",
+      "methods": ["GET", "POST", "PUT"],
+      "path": "/contacts/",
+      "mutability": "read_write",
+      "commands": ["contacts", "contact-upsert", "contact-tag", "contact-notes", "contact-note", "contact-tasks", "contact-task-upsert"],
+      "cost_tag": "free_api",
+      "notes": "PII-lean by default; --full explicitly required for customer contact details. Includes /contacts/upsert and /contacts/{id}/{tags,notes,tasks}."
+    },
+    {
+      "plane": "official_api_v2",
+      "version": "2021-07-28",
+      "methods": ["GET", "PUT"],
+      "path": "/opportunities/",
+      "mutability": "read_write",
+      "commands": ["pipelines", "opportunities", "opportunity-update"],
+      "cost_tag": "free_api",
+      "notes": "Includes /opportunities/pipelines, /opportunities/search, and /opportunities/{id} (name maxLength 255)."
+    },
+    {
+      "plane": "official_api_v2",
+      "version": "2021-07-28",
+      "methods": ["GET", "POST", "PUT"],
+      "path": "/calendars/",
+      "mutability": "read_write",
+      "commands": ["calendars", "calendar-slots", "calendar-events", "calendar-update", "appointment-create"],
+      "cost_tag": "free_api",
+      "notes": "Calendar inventory, free slots, event lookup, calendar updates, and appointment booking."
+    },
+    {
+      "plane": "official_api_v2",
+      "version": "2021-07-28",
+      "methods": ["GET", "POST"],
+      "path": "/conversations/",
+      "mutability": "read_write",
+      "commands": ["conversations", "conversation-messages", "conversation-send"],
+      "cost_tag": "metered_outbound",
+      "notes": "PII-lean conversation search and thread reads; POST /conversations/messages sends metered SMS/Email/WhatsApp messages."
+    },
+    {
+      "plane": "official_api_v2",
+      "version": "2021-07-28",
+      "methods": ["GET", "POST", "PUT", "DELETE"],
+      "path": "/links/",
+      "mutability": "read_write",
+      "commands": ["trigger-links", "trigger-link-upsert", "trigger-link-delete", "subaccount-rebrand"],
+      "cost_tag": "free_api",
+      "notes": "Sub-account trigger links CRUD."
+    },
+    {
+      "plane": "official_api_v2",
+      "version": "2021-07-28",
+      "methods": ["GET"],
+      "path": "/workflows/",
+      "mutability": "read",
+      "commands": ["workflows"],
+      "cost_tag": "free_api",
+      "notes": "List sub-account workflows via Official API v2."
+    },
+    {
+      "plane": "official_api_v2",
+      "version": "2021-07-28",
+      "methods": ["GET"],
+      "path": "/forms/",
+      "mutability": "read",
+      "commands": ["forms"],
+      "cost_tag": "free_api",
+      "notes": "List sub-account forms."
+    },
+    {
+      "plane": "official_api_v2",
+      "version": "2021-07-28",
+      "methods": ["GET"],
+      "path": "/surveys/",
+      "mutability": "read",
+      "commands": ["surveys"],
+      "cost_tag": "free_api",
+      "notes": "List sub-account surveys."
+    },
+    {
+      "plane": "official_api_v2",
+      "version": "2021-07-28",
+      "methods": ["GET"],
+      "path": "/emails/builder",
+      "mutability": "read",
+      "commands": ["email-templates"],
+      "cost_tag": "free_api",
+      "notes": "List Email Builder templates."
+    },
+    {
+      "plane": "official_api_v2",
+      "version": "2021-07-28",
+      "methods": ["GET"],
+      "path": "/funnels/funnel/list",
+      "mutability": "read",
+      "commands": ["funnels"],
+      "cost_tag": "free_api",
+      "notes": "List funnels and URL redirects (/funnels/lookup/redirect/list paginated at limit <= 20)."
+    },
+    {
+      "plane": "official_api_v2",
+      "version": "2021-07-28",
+      "methods": ["GET"],
+      "path": "/medias/files",
+      "mutability": "read",
+      "commands": ["medias"],
+      "cost_tag": "free_api",
+      "notes": "List Media Library files."
+    },
+    {
+      "plane": "official_api_v2",
+      "version": "2021-07-28",
+      "methods": ["GET"],
+      "path": "/products/",
+      "mutability": "read",
+      "commands": ["products"],
+      "cost_tag": "free_api",
+      "notes": "List sub-account products."
+    },
+    {
+      "plane": "official_api_v2",
+      "version": "2021-07-28",
+      "methods": ["GET"],
+      "path": "/invoices/",
+      "mutability": "read",
+      "commands": ["invoices"],
+      "cost_tag": "free_api",
+      "notes": "List sub-account invoices."
+    },
+    {
+      "plane": "official_api_v2",
+      "version": "2021-07-28",
+      "methods": ["GET"],
+      "path": "/payments/transactions",
+      "mutability": "read",
+      "commands": ["transactions"],
+      "cost_tag": "free_api",
+      "notes": "List payment transactions."
+    },
+    {
+      "plane": "official_api_v2",
+      "version": "2021-07-28",
+      "methods": ["GET"],
+      "path": "/blogs/site/all",
+      "mutability": "read",
+      "commands": ["blogs"],
+      "cost_tag": "free_api",
+      "notes": "List blog sites."
+    },
+    {
+      "plane": "official_api_v2",
+      "version": "2021-07-28",
+      "methods": ["GET", "POST"],
+      "path": "/objects/",
+      "mutability": "read",
+      "commands": ["objects", "object-records", "associations"],
+      "cost_tag": "free_api",
+      "notes": "Custom Objects v2 schema listing, record search (POST /objects/{key}/records/search), and associations."
+    },
+    {
+      "plane": "official_api_v2",
+      "version": "2021-07-28",
+      "methods": ["GET", "POST"],
+      "path": "/voice-ai/agents",
+      "mutability": "read",
+      "commands": ["voice-ai-agents", "voice-ai-calls", "conversation-ai-agents"],
+      "cost_tag": "free_api",
+      "notes": "Agent Studio Voice AI agents, PII-lean call logs (/voice-ai/dashboard/call-logs), and Conversation AI agent search (/conversation-ai/agents/search)."
+    },
+    {
+      "plane": "official_api_v2",
+      "version": "2021-07-28",
+      "methods": ["GET", "POST"],
+      "path": "/social-media-posting/{locationId}/accounts",
+      "mutability": "read",
+      "commands": ["social-accounts", "social-posts", "x-bridge-sync"],
+      "cost_tag": "free_api",
+      "notes": "Social Planner accounts and posts list (POST /social-media-posting/{locationId}/posts/list)."
+    },
+    {
+      "plane": "workflows_api_v3",
+      "version": "v3",
+      "methods": ["GET"],
+      "path": "/workflows/step-types",
+      "mutability": "read",
+      "commands": ["workflow-step-types"],
+      "cost_tag": "free_api",
+      "notes": "Catalog of Workflows API v3 step types (beta-gated per location)."
+    },
+    {
+      "plane": "workflows_api_v3",
+      "version": "v3",
+      "methods": ["GET"],
+      "path": "/workflows/{workflowId}/definition",
+      "mutability": "read",
+      "commands": ["workflow-inspect"],
+      "cost_tag": "free_api",
+      "notes": "Inspect workflow v3 definition graph (beta-gated per location)."
+    },
+    {
+      "plane": "workflows_api_v3",
+      "version": "v3",
+      "methods": ["GET"],
+      "path": "/workflows/{workflowId}/logs",
+      "mutability": "read",
+      "commands": ["workflow-logs"],
+      "cost_tag": "free_api",
+      "notes": "Inspect workflow v3 execution logs (beta-gated per location)."
+    },
+    {
+      "plane": "workflows_api_v3",
+      "version": "v3",
+      "methods": ["POST"],
+      "path": "/workflows/definition/validate",
+      "mutability": "read",
+      "commands": ["workflow-validate"],
+      "cost_tag": "free_api",
+      "notes": "Validate a workflow v3 definition JSON without mutating remote state."
+    },
+    {
+      "plane": "workflows_api_v3",
+      "version": "v3",
+      "methods": ["PUT"],
+      "path": "/workflows/{workflowId}/status",
+      "mutability": "write",
+      "commands": ["workflow-status"],
+      "cost_tag": "free_api",
+      "notes": "Preview-first single-workflow status toggle (beta-gated per location)."
+    },
+    {
+      "plane": "internal_backend",
+      "version": "2021-07-28",
+      "methods": ["GET"],
+      "path": "/companies/{companyId}",
+      "mutability": "read",
+      "commands": ["rebilling-sync", "location-provision"],
+      "cost_tag": "free_api",
+      "notes": "Read agency metadata including stripeConnectId for optional SaaS rebilling holds."
+    },
+    {
+      "plane": "internal_backend",
+      "version": "2021-07-28",
+      "methods": ["GET", "POST", "PUT"],
+      "path": "/locations/",
+      "mutability": "read_write",
+      "commands": ["agency-locations", "location-create", "location-provision", "location-rename", "location-unnerf", "location-full-unnerf", "location-batch-clone", "location-rebrand"],
+      "cost_tag": "free_api",
+      "notes": "POST /locations/ strictly omits firstName and lastName (rejected with HTTP 422 on backend.leadconnectorhq.com). Includes /locations/search and /locations/{locationId}."
+    },
+    {
+      "plane": "internal_backend",
+      "version": "2021-07-28",
+      "methods": ["GET", "POST", "PUT"],
+      "path": "/users/",
+      "mutability": "read_write",
+      "commands": ["agency-users", "user-inspect", "user-create", "user-unnerf", "user-sync-locations", "location-provision"],
+      "cost_tag": "free_api",
+      "notes": "POST /users/ creates Account/Admin users with 57 V1 permissions, dynamic full V2 scopes (excluding campaigns.readonly and workflows.readonly), and scopesAssignedToOnly: []. Includes /users/search (read), /users/permissions (read), and /users/{userId} (read/write)."
+    },
+    {
+      "plane": "internal_backend",
+      "version": "2021-07-28",
+      "methods": ["GET", "POST"],
+      "path": "/reporting/dashboards/{dashboardId}/permissions",
+      "mutability": "read_write",
+      "commands": ["dashboard-permissions", "unlock-dashboards", "location-full-unnerf", "location-provision"],
+      "cost_tag": "free_api",
+      "notes": "GET returns data.permission; POST requires permissionAccess with agency_user, account_admin, and account_user set to full."
+    },
+    {
+      "plane": "internal_backend",
+      "version": "2021-07-28",
+      "methods": ["GET", "PUT"],
+      "path": "/email-isv/Setting/feature/location/{locationId}",
+      "mutability": "read_write",
+      "commands": ["smtp-status", "smtp-unlock", "email-domains", "location-full-unnerf", "location-provision"],
+      "cost_tag": "free_api",
+      "notes": "Two-level Custom SMTP unlock (company + location blockAddSmtp: false) paired with GET /email-isv/onload and /email-isv/feature/domain/list."
+    },
+    {
+      "plane": "internal_backend",
+      "version": "2021-07-28",
+      "methods": ["GET", "PUT", "POST"],
+      "path": "/saas-billing-v2/billing-config/LOCATION/{locationId}",
+      "mutability": "read_write",
+      "commands": ["rebilling-status", "rebilling-sync", "location-full-unnerf", "location-provision"],
+      "cost_tag": "billing_config",
+      "notes": "14-product SaaS Billing v2 store (GET /LOCATION/{id}, PUT /group/{id}/{keys}). Guarded by excluded_rebilling_location_ids and --no-hold."
+    },
+    {
+      "plane": "internal_backend",
+      "version": "2021-07-28",
+      "methods": ["POST"],
+      "path": "/saas_service/saas-config/{locationId}/enable-saas",
+      "mutability": "write",
+      "commands": ["rebilling-sync", "location-full-unnerf", "location-batch-clone", "location-provision"],
+      "cost_tag": "stripe_customer_creation",
+      "notes": "Transitions not_activated -> setup_pending (REBILLING hold). Always pre-checks saasMode and stripeCustomerId to prevent duplicate Stripe customers; skipped on --no-hold or excluded_rebilling_location_ids; defaults off for rebilling-sync --all-locations unless --enable-hold is passed."
+    },
+    {
+      "plane": "internal_backend",
+      "version": "2021-07-28",
+      "methods": ["PUT"],
+      "path": "/saas-api/saas-config/allow-attach-rebilling/{locationId}",
+      "mutability": "write",
+      "commands": ["rebilling-sync", "location-full-unnerf", "location-provision"],
+      "cost_tag": "billing_config",
+      "notes": "Allows rebilling markup attachment after enable-saas."
+    },
+    {
+      "plane": "internal_backend",
+      "version": "2021-07-28",
+      "methods": ["GET", "PUT"],
+      "path": "/saas-api/location-metadata/{locationId}",
+      "mutability": "read_write",
+      "commands": ["rebilling-status", "rebilling-sync", "saas-hold-release", "location-full-unnerf", "location-provision"],
+      "cost_tag": "billing_config",
+      "notes": "Location SaaS metadata store; saas-hold-release reverts setup_pending -> not_activated (paymentPendingReason: null) paired with PUT /locations/{id}."
+    },
+    {
+      "plane": "internal_backend",
+      "version": "2021-07-28",
+      "methods": ["GET", "POST", "DELETE"],
+      "path": "/marketplace/private-integration/location/{locationId}",
+      "mutability": "read_write",
+      "commands": ["pit-list", "pit-create", "pit-delete", "location-provision", "location-batch-clone"],
+      "cost_tag": "free_api",
+      "notes": "Mints 180-scope sub-account Private Integration Tokens (pit-...) derived from GET /oauth/static/scopes minus agency-only scopes."
+    },
+    {
+      "plane": "internal_backend",
+      "version": "2021-07-28",
+      "methods": ["GET", "POST"],
+      "path": "/snapshots/v2/{companyId}",
+      "mutability": "read_write",
+      "commands": ["snapshots-list", "snapshot-inspect", "snapshot-create", "snapshot-refresh", "snapshot-push", "snapshot-share-link", "location-batch-clone"],
+      "cost_tag": "free_api",
+      "notes": "Agency Snapshots V2 lifecycle, batch push, and share link generation."
+    },
+    {
+      "plane": "internal_backend",
+      "version": "2021-07-28",
+      "methods": ["GET", "PUT"],
+      "path": "/workflow/{locationId}/change-status",
+      "mutability": "read_write",
+      "commands": ["agency-workflows", "agency-workflow-xray", "workflow-bulk-status", "workflow-steps-rebrand"],
+      "cost_tag": "free_api",
+      "notes": "Internal workflow step X-ray (GET /workflow/{loc}/{wf}), bulk step rebrand (PUT /workflow/{loc}/{wf}), and 1-call bulk draft/publish across non-beta locations."
+    },
+    {
+      "plane": "internal_backend",
+      "version": "2021-07-28",
+      "methods": ["GET", "POST", "PUT"],
+      "path": "/phone-system/twilio-accounts",
+      "mutability": "read_write",
+      "commands": ["a2p-trust-center-status", "a2p-trust-center-stage"],
+      "cost_tag": "free_api",
+      "notes": "LC Phone sub-account provisioning, available numbers, KYC compliance check, and A2P 10DLC Trust Center campaign draft staging."
+    }
+  ]
+}

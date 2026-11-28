@@ -96,7 +96,7 @@ legends-gohighlevel smtp-unlock --all-locations --apply --confirm-plan SHA256_FR
 legends-gohighlevel email-domains --location-id LOCATION_ID
 ```
 
-### Layer 5: 4-store + 14-product SaaS Billing v2 rebilling (`1.05x` / `markup: 5`)
+### Layer 5: 4-store + 14-product SaaS Billing v2 rebilling (`1.05x` / `markup: 5`) and hold safety
 
 Inspect and synchronize `1.05x` (`markup: 5`) rebilling across all 4 HighLevel stores (`saas-billing-v2`, `update-twilio-rebilling`, `location.settings.saasSettings`, and `location-metadata`) and all **14 metered products** (`workflow_premium_actions`, `workflow_ai`, `conversation_AI`, `voiceAI`, `contentAI`, `reviewsAI`, `agentStudio`, `askai`, `aiStudio`, `EmailVerification`, `domainPurchase`, `whatsApp`, `emailWarmup`, `creatorStudio`) with:
 
@@ -105,6 +105,33 @@ legends-gohighlevel rebilling-status --all-locations
 legends-gohighlevel rebilling-sync --all-locations --markup 5
 legends-gohighlevel rebilling-sync --all-locations --markup 5 --apply --confirm-plan SHA256_FROM_PREVIEW
 ```
+
+- **Hold visibility (`hold_pending`):** `rebilling-status` explicitly flags `hold_pending: true` whenever `saasMode == "setup_pending"` or `paymentPendingReason == "REBILLING"`, along with `hold_pending_count` and `hold_pending_location_ids`.
+- **Exclusion guard and safe `--all-locations` default:** Add non-rebilled internal/house sub-account IDs to `excluded_rebilling_location_ids` in `~/.config/legends-gohighlevel/agency.json` (or pass `--exclude-location-ids` / `--no-hold`). `rebilling-sync --all-locations` keeps Stripe SaaS hold activation OFF by default unless `--enable-hold` is explicitly passed.
+- **Releasing an unintended hold (`saas-hold-release`):** To revert `setup_pending` -> `not_activated` (`paymentPendingReason: null`) across both `PUT /saas-api/location-metadata/{locationId}` and `PUT /locations/{locationId}` (preserving existing `settings.saasSettings` fields) with readback verification:
+  ```sh
+  legends-gohighlevel saas-hold-release --location-id LOCATION_ID
+  legends-gohighlevel saas-hold-release --location-id LOCATION_ID --apply --confirm-plan SHA256_FROM_PREVIEW
+  ```
+
+## Pure-API User Provisioning (`user-create`) and Blank Sub-Account Provisioning (`location-provision`)
+
+HighLevel's agency web UI frequently restructures its inline sub-account creation modal. Pure-API provisioning on `backend.leadconnectorhq.com` bypasses UI wizard drift completely:
+
+1. **Pure-API Account/Admin user creation (`POST /users/`):**
+   - Payload requires `companyId`, `firstName`, `lastName`, `name`, `email`, `source: "agency_team"`, `type: "account"`, `role: "admin"`, `locationIds`, all 57 `UNNERFED_V1_PERMISSIONS`, dynamic full V2 scopes (excluding mutually-exclusive `campaigns.readonly` and `workflows.readonly`), and `scopesAssignedToOnly: []`.
+   - Pass `--allow-alias-fallback --alias-tag ghl` (or any custom tag) to retry with `local+<tag>@domain` when HighLevel rejects a primary email due to cross-agency uniqueness. Fails closed on non-Account/Admin or ambiguous existing user records, and verifies via `GET /users/{id}` + `GET /users/permissions`.
+   ```sh
+   legends-gohighlevel user-create --email owner@example.com --first-name Jane --last-name Doe \
+     --location-ids LOCATION_ID --allow-alias-fallback --alias-tag ghl
+   ```
+2. **1-Command Blank Sub-Account Provisioning (`location-provision`):**
+   - Executes exact-name collision check -> `POST /locations/` (**strictly omitting** `firstName` and `lastName`, which `backend.leadconnectorhq.com` rejects with `HTTP 422`) -> optional Stripe SaaS rebilling hold (skipping cleanly on `--no-hold` or excluded IDs, and pre-checking `saasMode` / `stripeCustomerId` before `enable-saas` to prevent duplicate Stripe customers) -> Account/Admin user creation or attachment -> 5-layer governance un-nerf -> optional `--create-pit` -> full multi-layer readback verification (attaching `location_id` and `completed_steps` on any mid-pipeline error).
+   ```sh
+   legends-gohighlevel location-provision --name "Client Workspace" --email billing@example.com \
+     --country US --timezone America/New_York --owner-email owner@example.com \
+     --owner-first-name Jane --owner-last-name Doe --create-pit --save-profile client-workspace
+   ```
 
 ## 1-Command 5-Layer Full Un-Nerf (`location-full-unnerf`)
 

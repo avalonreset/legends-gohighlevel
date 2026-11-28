@@ -6,7 +6,14 @@ import re
 import time
 from typing import Any
 
-from .api import BackendClient, HighLevelError, _mask_token, save_subaccount_profile, valid_id
+from .api import (
+    BackendClient,
+    HighLevelError,
+    _mask_token,
+    load_agency_config,
+    save_subaccount_profile,
+    valid_id,
+)
 from .crm import plan_digest
 from .governance import (
     AGENCY_ONLY_V2_SCOPES,
@@ -21,6 +28,26 @@ from .governance import (
 )
 
 PLUS_ALIAS_RE = re.compile(r"^([^+@]+)\+[^@]+@(.+)$")
+ALIAS_TAG_RE = re.compile(r"[A-Za-z0-9._-]{1,32}\Z")
+COUNTRY_NAME_MAP: dict[str, str] = {
+    "united states": "US",
+    "united states of america": "US",
+    "usa": "US",
+    "united kingdom": "GB",
+    "uk": "GB",
+    "great britain": "GB",
+    "netherlands": "NL",
+    "the netherlands": "NL",
+    "canada": "CA",
+    "australia": "AU",
+    "germany": "DE",
+    "france": "FR",
+    "belgium": "BE",
+    "ireland": "IE",
+    "spain": "ES",
+    "italy": "IT",
+    "new zealand": "NZ",
+}
 SCOPE_EQUIVALENTS: dict[str, tuple[str, ...]] = {
     "funnels.readonly": ("funnels.write",),
     "websites.readonly": ("websites.write",),
@@ -45,6 +72,159 @@ def _canonical_base_email(email: str) -> str:
     if m:
         return f"{m.group(1)}@{m.group(2)}"
     return clean
+
+
+def _normalize_country_code(country: str | None, default: str = "US") -> str:
+    raw = (country or default or "US").strip()
+    if not raw:
+        return default
+    mapped = COUNTRY_NAME_MAP.get(raw.lower())
+    if mapped:
+        return mapped
+    upper = raw.upper()
+    if re.fullmatch(r"[A-Z]{2}", upper):
+        return upper
+    raise HighLevelError(
+        f"Invalid ISO-2 country code '{raw}'; provide a 2-letter code such as US, GB, NL, CA, or AU."
+    )
+
+
+def _resolve_excluded_rebilling_location_ids(
+    backend: BackendClient,
+    exclude_location_ids: list[str] | None = None,
+) -> list[str]:
+    if hasattr(backend, "excluded_rebilling_location_ids"):
+        configured = list(getattr(backend, "excluded_rebilling_location_ids") or ())
+    else:
+        configured = list(load_agency_config().get("excluded_rebilling_location_ids") or ())
+    combined: list[str] = []
+    for raw in [*configured, *(exclude_location_ids or ())]:
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        lid = valid_id(text)
+        if lid not in combined:
+            combined.append(lid)
+    return combined
+
+
+def _validate_email(email: str | None, *, label: str = "--email") -> str:
+    clean = (email or "").strip().lower()
+    if not clean or clean.count("@") != 1 or any(ch.isspace() for ch in clean):
+        raise HighLevelError(f"Provide a valid email address for {label}.")
+    local, domain = clean.split("@", 1)
+    if not local or not domain or "." not in domain:
+        raise HighLevelError(f"Provide a valid email address for {label}.")
+    return clean
+
+
+def _build_alias_email(email: str, alias_tag: str = "ghl") -> str:
+    clean_email = _validate_email(email)
+    tag = (alias_tag or "ghl").strip().lstrip("+")
+    if not ALIAS_TAG_RE.fullmatch(tag):
+        raise HighLevelError(
+            "Invalid --alias-tag; use 1-32 alphanumeric, dot, underscore, or hyphen characters (e.g. ghl or subaccount)."
+        )
+    local, domain = clean_email.split("@", 1)
+    base_local = local.split("+", 1)[0]
+    if not base_local:
+        raise HighLevelError("Cannot construct plus-alias from email with empty local part.")
+    return f"{base_local}+{tag}@{domain}"
+
+
+def _resolve_user_names(
+    first_name: str | None,
+    last_name: str | None,
+    name: str | None,
+) -> tuple[str, str, str]:
+    clean_first = (first_name or "").strip()
+    clean_last = (last_name or "").strip()
+    clean_name = (name or "").strip()
+    if clean_first and clean_last:
+        full = clean_name or f"{clean_first} {clean_last}"
+        return clean_first, clean_last, full
+    if clean_name:
+        parts = clean_name.split()
+        if len(parts) >= 2:
+            first = clean_first or parts[0]
+            last = clean_last or " ".join(parts[1:])
+            return first, last, clean_name
+        first = clean_first or parts[0]
+        last = clean_last or "Admin"
+        return first, last, f"{first} {last}".strip()
+    if clean_first:
+        last = clean_last or "Admin"
+        return clean_first, last, f"{clean_first} {last}".strip()
+    raise HighLevelError("Provide --first-name and --last-name (or --name).")
+
+
+def _resolve_full_v2_scopes(
+    backend: BackendClient,
+    *,
+    user_type: str = "account",
+    role: str = "admin",
+    user_id: str | None = None,
+) -> list[str]:
+    excluded_readonly = {pair[0] for pair in MUTUALLY_EXCLUSIVE_V2_SCOPES}
+    excluded_agency = set(AGENCY_ONLY_V2_SCOPES)
+    query: dict[str, Any] = {"type": user_type, "role": role}
+    if user_id:
+        query["userId"] = valid_id(user_id)
+    elif getattr(backend, "worker_user_id", None):
+        try:
+            query["userId"] = valid_id(str(backend.worker_user_id))
+        except HighLevelError:
+            pass
+
+    catalog_scopes: list[str] = []
+    try:
+        catalog_res = backend.request("GET", "/users/permissions", query=query)
+        raw_catalog = catalog_res.get("permissions", {}) if isinstance(catalog_res, dict) else {}
+        if isinstance(raw_catalog, dict):
+            for k, meta in raw_catalog.items():
+                scope_id = str(k)
+                if scope_id in excluded_readonly:
+                    continue
+                if user_type == "account" and scope_id in excluded_agency:
+                    continue
+                if user_type == "agency" and scope_id in excluded_agency:
+                    if not (isinstance(meta, dict) and meta.get("enabled") is True):
+                        continue
+                catalog_scopes.append(scope_id)
+        elif isinstance(raw_catalog, list):
+            for item in raw_catalog:
+                if isinstance(item, dict) and item.get("id"):
+                    scope_id = str(item["id"])
+                    if scope_id in excluded_readonly:
+                        continue
+                    if user_type == "account" and scope_id in excluded_agency:
+                        continue
+                    catalog_scopes.append(scope_id)
+    except HighLevelError:
+        catalog_scopes = []
+
+    if user_type == "account" and role == "admin":
+        baseline = [s for s in CRITICAL_ACCOUNT_ADMIN_V2_SCOPES if s not in excluded_readonly]
+        merged = list(dict.fromkeys([*catalog_scopes, *baseline]))
+        return merged
+    if catalog_scopes:
+        return list(dict.fromkeys(catalog_scopes))
+    return [s for s in CRITICAL_ACCOUNT_ADMIN_V2_SCOPES if s not in excluded_readonly]
+
+
+def _is_email_conflict_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(
+        marker in msg
+        for marker in (
+            "duplicate/email conflict",
+            "already exists",
+            "duplicate",
+            "email conflict",
+            "email already",
+            "http 409",
+        )
+    )
 
 
 def list_agency_locations(
@@ -355,7 +535,22 @@ def _resolve_user_id(
         raise HighLevelError("Provide --user-id or --email.")
     directory = list_agency_users(backend, company_id=company_id)["users"]
     clean_email = email.strip().lower()
-    matches = [u for u in directory if u["email"].lower() == clean_email]
+    active_matches = [
+        u
+        for u in directory
+        if not u.get("deleted") and str(u.get("email") or "").strip().lower() == clean_email
+    ]
+    if len(active_matches) > 1:
+        raise HighLevelError(
+            f"Ambiguous user lookup for email '{email}' ({len(active_matches)} active matches); pass --user-id explicitly."
+        )
+    if active_matches:
+        return valid_id(active_matches[0]["id"])
+    matches = [u for u in directory if str(u.get("email") or "").strip().lower() == clean_email]
+    if len(matches) > 1:
+        raise HighLevelError(
+            f"Ambiguous user lookup for email '{email}' ({len(matches)} matches); pass --user-id explicitly."
+        )
     if not matches:
         raise HighLevelError(f"No user found matching email '{email}'.")
     return valid_id(matches[0]["id"])
@@ -625,6 +820,291 @@ def apply_user_unnerf_plan(
         "verified": True,
         "scopes_count": after["scopes_count"],
         "catalog_enabled_count": after["catalog_enabled_count"],
+    }
+
+
+def make_user_create_plan(
+    backend: BackendClient,
+    *,
+    email: str,
+    first_name: str | None = None,
+    last_name: str | None = None,
+    name: str | None = None,
+    location_ids: list[str] | None = None,
+    user_type: str = "account",
+    role: str = "admin",
+    allow_alias_fallback: bool = False,
+    alias_tag: str = "ghl",
+    attach_if_exists: bool = False,
+    company_id: str | None = None,
+) -> dict[str, Any]:
+    """Build a preview-first plan to create (or attach/un-nerf) an Account/Admin user via POST /users/."""
+    cid = _require_company_id(backend, company_id)
+    clean_email = _validate_email(email, label="--email")
+    utype = (user_type or "account").strip().lower()
+    urole = (role or "admin").strip().lower()
+    if utype not in {"account", "agency"}:
+        raise HighLevelError("User --type must be 'account' or 'agency'.")
+    if urole not in {"admin", "user"}:
+        raise HighLevelError("User --role must be 'admin' or 'user'.")
+
+    clean_locs: list[str] = []
+    for raw_lid in location_ids or []:
+        text = str(raw_lid or "").strip()
+        if text:
+            lid = valid_id(text)
+            if lid not in clean_locs:
+                clean_locs.append(lid)
+    if utype == "account" and not clean_locs:
+        raise HighLevelError("Provide at least one location ID in --location-ids for an account user.")
+
+    directory = list_agency_users(backend, company_id=cid)["users"]
+    active_users = [u for u in directory if not u.get("deleted")]
+    exact_matches = [
+        u for u in active_users if str(u.get("email") or "").strip().lower() == clean_email
+    ]
+    if len(exact_matches) > 1:
+        raise HighLevelError(
+            f"Ambiguous existing user records for email '{clean_email}' ({len(exact_matches)} active matches); resolve duplicates before provisioning."
+        )
+
+    alias_fallback_email: str | None = None
+    existing_alias_user_id: str | None = None
+    if allow_alias_fallback:
+        alias_fallback_email = _build_alias_email(clean_email, alias_tag=alias_tag)
+        if alias_fallback_email == clean_email:
+            alias_fallback_email = None
+        else:
+            alias_matches = [
+                u
+                for u in active_users
+                if str(u.get("email") or "").strip().lower() == alias_fallback_email
+            ]
+            if len(alias_matches) > 1:
+                raise HighLevelError(
+                    f"Ambiguous existing user records for fallback alias '{alias_fallback_email}' ({len(alias_matches)} active matches)."
+                )
+            if len(alias_matches) == 1:
+                alias_existing = alias_matches[0]
+                if alias_existing.get("type") != "account" or alias_existing.get("role") != "admin":
+                    raise HighLevelError(
+                        f"Existing fallback alias user '{alias_fallback_email}' ({alias_existing['id']}) has "
+                        f"type={alias_existing.get('type')!r}, role={alias_existing.get('role')!r}; refusing to modify non-Account/Admin user."
+                    )
+                existing_alias_user_id = valid_id(str(alias_existing["id"]))
+
+    if len(exact_matches) == 1:
+        existing = exact_matches[0]
+        if existing.get("type") != "account" or existing.get("role") != "admin":
+            raise HighLevelError(
+                f"Existing user '{clean_email}' ({existing['id']}) has type={existing.get('type')!r}, "
+                f"role={existing.get('role')!r}; refusing to modify non-Account/Admin user."
+            )
+        if not attach_if_exists:
+            raise HighLevelError(
+                f"User '{clean_email}' already exists ({existing['id']}); use user-unnerf or user-sync-locations, or pass --attach-if-exists."
+            )
+        existing_uid = valid_id(str(existing["id"]))
+        merged_locs = list(dict.fromkeys([*existing.get("location_ids", []), *clean_locs]))
+        target_scopes = _resolve_full_v2_scopes(
+            backend, user_type="account", role="admin", user_id=existing_uid
+        )
+        proposed_payload = {
+            "companyId": cid,
+            "source": "agency_team",
+            "type": "account",
+            "role": "admin",
+            "locationIds": merged_locs,
+            "permissions": dict(UNNERFED_V1_PERMISSIONS),
+            "scopes": target_scopes,
+            "scopesAssignedToOnly": [],
+        }
+        plan_core = {
+            "resource": "user",
+            "action": "attach_existing_user",
+            "company_id": cid,
+            "existing_user_id": existing_uid,
+            "email": clean_email,
+            "type": "account",
+            "role": "admin",
+            "location_ids": merged_locs,
+            "scopes_count": len(target_scopes),
+            "allow_alias_fallback": bool(allow_alias_fallback),
+            "alias_tag": (alias_tag or "ghl").strip().lstrip("+"),
+            "alias_fallback_email": alias_fallback_email,
+            "existing_alias_user_id": existing_alias_user_id,
+            "attach_if_exists": True,
+            "proposed_request": {
+                "method": "PUT",
+                "path": f"/users/{existing_uid}",
+                "payload": proposed_payload,
+            },
+        }
+        return {**plan_core, "sha256": plan_digest(plan_core)}
+
+    first, last, full_name = _resolve_user_names(first_name, last_name, name)
+    target_scopes = _resolve_full_v2_scopes(backend, user_type=utype, role=urole)
+    proposed_payload = {
+        "companyId": cid,
+        "firstName": first,
+        "lastName": last,
+        "name": full_name,
+        "email": clean_email,
+        "source": "agency_team",
+        "type": utype,
+        "role": urole,
+        "locationIds": clean_locs,
+        "permissions": dict(UNNERFED_V1_PERMISSIONS),
+        "scopes": target_scopes,
+        "scopesAssignedToOnly": [],
+    }
+    plan_core = {
+        "resource": "user",
+        "action": "create_user",
+        "company_id": cid,
+        "email": clean_email,
+        "first_name": first,
+        "last_name": last,
+        "name": full_name,
+        "type": utype,
+        "role": urole,
+        "location_ids": clean_locs,
+        "scopes_count": len(target_scopes),
+        "allow_alias_fallback": bool(allow_alias_fallback),
+        "alias_tag": (alias_tag or "ghl").strip().lstrip("+"),
+        "alias_fallback_email": alias_fallback_email,
+        "existing_alias_user_id": existing_alias_user_id,
+        "attach_if_exists": bool(attach_if_exists),
+        "proposed_request": {
+            "method": "POST",
+            "path": "/users/",
+            "payload": proposed_payload,
+        },
+    }
+    return {**plan_core, "sha256": plan_digest(plan_core)}
+
+
+def apply_user_create_plan(
+    backend: BackendClient,
+    plan: dict[str, Any],
+    *,
+    confirm_plan: str,
+) -> dict[str, Any]:
+    if confirm_plan != plan.get("sha256"):
+        raise HighLevelError("--confirm-plan hash does not match the current preview state; re-run preview.")
+
+    cid = valid_id(str(plan["company_id"]))
+    req = plan["proposed_request"]
+    payload = dict(req["payload"])
+    requested_email = str(plan["email"]).strip().lower()
+    effective_email = requested_email
+    alias_fallback_used = False
+    action = str(plan.get("action") or "create_user")
+
+    if action == "attach_existing_user":
+        uid = valid_id(str(plan["existing_user_id"]))
+        backend.request(req["method"], req["path"], body=payload)
+    else:
+        res: dict[str, Any] | None = None
+        try:
+            raw_res = backend.request(req["method"], req["path"], body=payload)
+            res = raw_res if isinstance(raw_res, dict) else {}
+        except HighLevelError as exc:
+            fallback_email = plan.get("alias_fallback_email")
+            if plan.get("allow_alias_fallback") and fallback_email and _is_email_conflict_error(exc):
+                existing_alias_uid = plan.get("existing_alias_user_id")
+                if existing_alias_uid and plan.get("attach_if_exists"):
+                    alias_uid = valid_id(str(existing_alias_uid))
+                    alias_doc = backend.request("GET", f"/users/{alias_uid}")
+                    alias_roles = alias_doc.get("roles") if isinstance(alias_doc.get("roles"), dict) else {}
+                    if alias_roles.get("type") != "account" or alias_roles.get("role") != "admin":
+                        raise HighLevelError(
+                            f"Fallback alias user '{fallback_email}' ({alias_uid}) is not Account/Admin; refusing modification."
+                        ) from None
+                    merged_locs = list(
+                        dict.fromkeys(
+                            [*(str(x) for x in (alias_roles.get("locationIds") or [])), *payload["locationIds"]]
+                        )
+                    )
+                    put_payload = {
+                        "companyId": cid,
+                        "source": "agency_team",
+                        "type": "account",
+                        "role": "admin",
+                        "locationIds": merged_locs,
+                        "permissions": payload["permissions"],
+                        "scopes": payload["scopes"],
+                        "scopesAssignedToOnly": [],
+                    }
+                    backend.request("PUT", f"/users/{alias_uid}", body=put_payload)
+                    res = {"id": alias_uid}
+                else:
+                    alias_payload = dict(payload)
+                    alias_payload["email"] = str(fallback_email)
+                    raw_alias = backend.request("POST", "/users/", body=alias_payload)
+                    res = raw_alias if isinstance(raw_alias, dict) else {}
+                alias_fallback_used = True
+                effective_email = str(fallback_email).strip().lower()
+            else:
+                raise
+
+        user_obj = res.get("user", res) if isinstance(res, dict) else {}
+        raw_uid = str(
+            (user_obj.get("id") or user_obj.get("_id") or "")
+            if isinstance(user_obj, dict)
+            else ""
+        ) or str(res.get("id") or res.get("_id") or "")
+        if not raw_uid:
+            raise HighLevelError("User creation did not return a valid user ID.")
+        uid = valid_id(raw_uid)
+
+    expected_type = str(plan.get("type") or "account")
+    expected_role = str(plan.get("role") or "admin")
+    expected_locs = set(str(x) for x in (plan.get("location_ids") or []))
+
+    def _readback_ok(u_info: dict[str, Any]) -> bool:
+        actual_email = str(u_info.get("email") or "").strip().lower()
+        actual_locs = set(str(x) for x in (u_info.get("location_ids") or []))
+        return (
+            actual_email == effective_email
+            and str(u_info.get("type") or "") == expected_type
+            and str(u_info.get("role") or "") == expected_role
+            and expected_locs.issubset(actual_locs)
+            and bool(u_info.get("healthy"))
+        )
+
+    after = inspect_user(backend, user_id=uid, company_id=cid)["user"]
+    for _ in range(4):
+        if _readback_ok(after):
+            break
+        time.sleep(0.8)
+        after = inspect_user(backend, user_id=uid, company_id=cid)["user"]
+
+    if not _readback_ok(after):
+        err = HighLevelError(
+            f"User readback verification failed for user {uid} (email={after.get('email')}, "
+            f"type={after.get('type')}, role={after.get('role')}, healthy={after.get('healthy')})."
+        )
+        err.user_id = uid  # type: ignore[attr-defined]
+        raise err
+
+    return {
+        "mode": "applied",
+        "action": action,
+        "company_id": cid,
+        "user_id": uid,
+        "requested_email": requested_email,
+        "email": after["email"],
+        "alias_fallback_used": alias_fallback_used,
+        "type": after["type"],
+        "role": after["role"],
+        "location_ids": after["location_ids"],
+        "scopes_count": after["scopes_count"],
+        "catalog_enabled_count": after["catalog_enabled_count"],
+        "assigned_data_only_restrictions": after["assigned_data_only_restrictions"],
+        "missing_critical_v2_scopes": after["missing_critical_v2_scopes"],
+        "verified": True,
+        "readback": after,
     }
 
 
@@ -996,6 +1476,7 @@ def inspect_rebilling_status(
     all_locations: bool = False,
     company_id: str | None = None,
     markup: int = 5,
+    exclude_location_ids: list[str] | None = None,
 ) -> dict[str, Any]:
     target_locations: list[dict[str, Any]] = []
     if all_locations:
@@ -1008,6 +1489,8 @@ def inspect_rebilling_status(
         raise HighLevelError("Pass --location-id <id> or --all-locations.")
 
     expected_markup = int(markup)
+    excluded_ids = _resolve_excluded_rebilling_location_ids(backend, exclude_location_ids)
+    excluded_set = set(excluded_ids)
     items = []
     all_healthy = True
     for loc_ref in target_locations:
@@ -1033,6 +1516,18 @@ def inspect_rebilling_status(
         att_email = att_cfg.get("Email") if isinstance(att_cfg.get("Email"), dict) else {}
         meta_tw = meta.get("twilioRebilling") if isinstance(meta.get("twilioRebilling"), dict) else {}
         meta_mg = meta.get("mailgunRebilling") if isinstance(meta.get("mailgunRebilling"), dict) else {}
+        meta_saas_mode = str(meta.get("saasMode") or "").strip()
+        effective_mode = saas_mode if saas_mode != "not_activated" or not meta_saas_mode else meta_saas_mode
+        payment_pending_reason = (
+            meta.get("paymentPendingReason")
+            if meta.get("paymentPendingReason") is not None
+            else saas_settings.get("paymentPendingReason")
+        )
+        hold_pending = bool(
+            effective_mode == "setup_pending"
+            or saas_mode == "setup_pending"
+            or str(payment_pending_reason or "").strip().upper() == "REBILLING"
+        )
 
         v2_res = backend.request("GET", f"/saas-billing-v2/billing-config/LOCATION/{lid}")
         v2_data = v2_res.get("data", []) if isinstance(v2_res, dict) else []
@@ -1086,6 +1581,10 @@ def inspect_rebilling_status(
                 "location_name": loc_name,
                 "company_id": loc_cid,
                 "saas_mode": saas_mode,
+                "metadata_saas_mode": meta_saas_mode or saas_mode,
+                "payment_pending_reason": payment_pending_reason,
+                "hold_pending": hold_pending,
+                "rebilling_hold_excluded": lid in excluded_set,
                 "stripe_customer_id": saas_settings.get("stripeCustomerId") or meta.get("stripeCustomerId"),
                 "expected_markup": expected_markup,
                 "expected_multiplier": markup_to_multiplier(expected_markup),
@@ -1100,9 +1599,13 @@ def inspect_rebilling_status(
             }
         )
 
+    hold_pending_ids = [item["location_id"] for item in items if item["hold_pending"]]
     return {
         "ok": all_healthy,
         "count": len(items),
+        "hold_pending_count": len(hold_pending_ids),
+        "hold_pending_location_ids": hold_pending_ids,
+        "excluded_rebilling_location_ids": excluded_ids,
         "expected_markup": expected_markup,
         "expected_multiplier": markup_to_multiplier(expected_markup),
         "locations": items,
@@ -1117,21 +1620,41 @@ def make_rebilling_sync_plan(
     all_locations: bool = False,
     company_id: str | None = None,
     markup: int = 5,
-    enable_hold_if_needed: bool = True,
+    enable_hold_if_needed: bool | None = None,
+    no_hold: bool = False,
+    exclude_location_ids: list[str] | None = None,
 ) -> dict[str, Any]:
+    if no_hold and enable_hold_if_needed is True:
+        raise HighLevelError("Cannot combine --no-hold and --enable-hold.")
+    if no_hold:
+        effective_enable_hold = False
+    elif enable_hold_if_needed is None:
+        effective_enable_hold = not bool(all_locations)
+    else:
+        effective_enable_hold = bool(enable_hold_if_needed)
+
     cid = _require_company_id(backend, company_id)
     expected_markup = int(markup)
     multiplier = markup_to_multiplier(expected_markup)
     mailgun_price = round(0.000675 * multiplier, 8)
+    excluded_ids = _resolve_excluded_rebilling_location_ids(backend, exclude_location_ids)
+    excluded_set = set(excluded_ids)
     status = inspect_rebilling_status(
         backend,
         location_id=location_id,
         all_locations=all_locations,
         company_id=cid,
         markup=expected_markup,
+        exclude_location_ids=excluded_ids,
     )
     stripe_connect_id = ""
-    if enable_hold_if_needed and any(item.get("saas_mode") == "not_activated" for item in status["locations"]):
+    needs_stripe_connect = effective_enable_hold and any(
+        item["location_id"] not in excluded_set
+        and item.get("saas_mode") == "not_activated"
+        and not str(item.get("stripe_customer_id") or "").strip()
+        for item in status["locations"]
+    )
+    if needs_stripe_connect:
         try:
             comp_res = backend.request("GET", f"/companies/{cid}")
             comp = comp_res.get("company", comp_res) if isinstance(comp_res, dict) else {}
@@ -1141,11 +1664,35 @@ def make_rebilling_sync_plan(
 
     keys_csv = ",".join(SAAS_BILLING_V2_KEYS)
     targets = []
+    excluded_targets: list[str] = []
     for item in status["locations"]:
         lid = item["location_id"]
         loc_cid = item.get("company_id") or cid
         saas_mode = item.get("saas_mode") or "not_activated"
-        will_enable_hold = bool(enable_hold_if_needed and saas_mode == "not_activated" and stripe_connect_id)
+        if lid in excluded_set:
+            excluded_targets.append(lid)
+            targets.append(
+                {
+                    "location_id": lid,
+                    "location_name": item.get("location_name"),
+                    "company_id": loc_cid,
+                    "saas_mode": saas_mode,
+                    "effective_saas_mode": saas_mode,
+                    "excluded": True,
+                    "skip_reason": "excluded_rebilling_location_id",
+                    "already_healthy": True,
+                    "requests": None,
+                }
+            )
+            continue
+
+        existing_stripe_cus = str(item.get("stripe_customer_id") or "").strip()
+        will_enable_hold = bool(
+            effective_enable_hold
+            and saas_mode == "not_activated"
+            and not existing_stripe_cus
+            and stripe_connect_id
+        )
         effective_saas_mode = "setup_pending" if will_enable_hold else saas_mode
         active_flag = effective_saas_mode == "activated"
         v2_enabled_flag = effective_saas_mode in {"activated", "setup_pending"}
@@ -1168,11 +1715,13 @@ def make_rebilling_sync_plan(
                 "company_id": loc_cid,
                 "saas_mode": saas_mode,
                 "effective_saas_mode": effective_saas_mode,
+                "excluded": False,
                 "already_healthy": bool(item.get("healthy", False) and not will_enable_hold),
                 "before_summary": {
                     "location_twilio_rebilling": item.get("location_twilio_rebilling"),
                     "location_mailgun_rebilling": item.get("location_mailgun_rebilling"),
                     "saas_billing_v2_mismatch_count": len(item.get("saas_billing_v2_mismatches") or []),
+                    "hold_pending": bool(item.get("hold_pending")),
                 },
                 "requests": {
                     "enable_saas": (
@@ -1264,6 +1813,9 @@ def make_rebilling_sync_plan(
         "company_id": cid,
         "markup": expected_markup,
         "ui_multiplier": multiplier,
+        "enable_hold_if_needed": effective_enable_hold,
+        "no_hold": bool(no_hold),
+        "excluded_location_ids": excluded_targets,
         "target_count": len(targets),
         "targets": targets,
     }
@@ -1281,12 +1833,37 @@ def apply_rebilling_sync_plan(
 
     expected_markup = int(plan.get("markup", 5))
     results = []
+    skipped_excluded: list[str] = []
     for target in plan.get("targets", []):
         lid = valid_id(target["location_id"])
+        if target.get("excluded") or not isinstance(target.get("requests"), dict):
+            skipped_excluded.append(lid)
+            results.append(
+                {
+                    "location_id": lid,
+                    "location_name": target.get("location_name"),
+                    "saas_mode": target.get("saas_mode"),
+                    "excluded": True,
+                    "skipped": True,
+                    "verified": True,
+                }
+            )
+            continue
+
         reqs = target["requests"]
         en_req = reqs.get("enable_saas")
         if isinstance(en_req, dict):
-            backend.request(en_req["method"], en_req["path"], body=en_req["payload"])
+            live_loc_res = backend.request("GET", f"/locations/{lid}")
+            live_loc = live_loc_res.get("location", live_loc_res) if isinstance(live_loc_res, dict) else {}
+            live_saas = (
+                (live_loc.get("settings") or {}).get("saasSettings")
+                if isinstance(live_loc, dict) and isinstance(live_loc.get("settings"), dict)
+                else {}
+            )
+            live_mode = str((live_saas or {}).get("saasMode") or "not_activated")
+            live_cus = str((live_saas or {}).get("stripeCustomerId") or "").strip()
+            if live_mode == "not_activated" and not live_cus:
+                backend.request(en_req["method"], en_req["path"], body=en_req["payload"])
 
         att_req = reqs.get("allow_attach_rebilling")
         if isinstance(att_req, dict):
@@ -1328,7 +1905,9 @@ def apply_rebilling_sync_plan(
                 "location_id": lid,
                 "location_name": after.get("location_name"),
                 "saas_mode": after.get("saas_mode"),
+                "hold_pending": after.get("hold_pending"),
                 "markup": expected_markup,
+                "excluded": False,
                 "verified": True,
             }
         )
@@ -1340,6 +1919,199 @@ def apply_rebilling_sync_plan(
         "markup": expected_markup,
         "ui_multiplier": plan.get("ui_multiplier"),
         "count": len(results),
+        "skipped_excluded_locations": skipped_excluded,
+        "verified": True,
+        "results": results,
+    }
+
+
+def make_saas_hold_release_plan(
+    backend: BackendClient,
+    *,
+    location_id: str | None = None,
+    location_ids: list[str] | None = None,
+    company_id: str | None = None,
+) -> dict[str, Any]:
+    """Build a preview-first plan to revert SaaS rebilling hold (setup_pending -> not_activated, paymentPendingReason: null)."""
+    cid = _require_company_id(backend, company_id)
+    clean_locs: list[str] = []
+    for raw in [*(location_ids or ()), location_id]:
+        text = str(raw or "").strip()
+        if text:
+            lid = valid_id(text)
+            if lid not in clean_locs:
+                clean_locs.append(lid)
+    if not clean_locs:
+        raise HighLevelError("Pass --location-id or --location-ids.")
+
+    targets = []
+    for lid in clean_locs:
+        loc_res = backend.request("GET", f"/locations/{lid}")
+        loc = loc_res.get("location", loc_res) if isinstance(loc_res, dict) else {}
+        if not isinstance(loc, dict):
+            raise HighLevelError(f"Invalid location response for {lid}.")
+        loc_cid = str(loc.get("companyId") or "") or cid
+        settings = loc.get("settings") if isinstance(loc.get("settings"), dict) else {}
+        existing_saas = settings.get("saasSettings") if isinstance(settings.get("saasSettings"), dict) else {}
+        loc_mode = str(existing_saas.get("saasMode") or "not_activated")
+
+        meta_res = backend.request("GET", f"/saas-api/location-metadata/{lid}")
+        meta = meta_res.get("data", meta_res) if isinstance(meta_res, dict) else {}
+        if not isinstance(meta, dict):
+            meta = {}
+        meta_mode = str(meta.get("saasMode") or loc_mode or "not_activated")
+        payment_pending_reason = meta.get("paymentPendingReason")
+
+        if loc_mode == "activated" or meta_mode == "activated":
+            raise HighLevelError(
+                f"Location {lid} has active paid SaaS billing (saasMode='activated'); refusing to release hold on an activated location."
+            )
+
+        preserved_saas_settings = dict(existing_saas)
+        preserved_saas_settings["saasMode"] = "not_activated"
+        preserved_saas_settings["paymentPendingReason"] = None
+        loc_tw = dict(preserved_saas_settings.get("twilioRebilling") or {})
+        loc_tw["enabled"] = False
+        preserved_saas_settings["twilioRebilling"] = loc_tw
+        loc_mg = dict(preserved_saas_settings.get("mailgunRebilling") or {})
+        loc_mg["enabled"] = False
+        preserved_saas_settings["mailgunRebilling"] = loc_mg
+
+        meta_tw = dict(meta.get("twilioRebilling") or {})
+        meta_tw["enabled"] = False
+        meta_mg = dict(meta.get("mailgunRebilling") or {})
+        meta_mg["enabled"] = False
+        metadata_payload = {
+            "saasMode": "not_activated",
+            "paymentPendingReason": None,
+            "twilioRebilling": meta_tw,
+            "mailgunRebilling": meta_mg,
+        }
+        location_payload = {
+            "companyId": loc_cid,
+            "settings": {
+                "saasSettings": preserved_saas_settings,
+            },
+        }
+        already_released = (
+            loc_mode == "not_activated"
+            and meta_mode == "not_activated"
+            and payment_pending_reason is None
+        )
+        targets.append(
+            {
+                "location_id": lid,
+                "location_name": loc.get("name"),
+                "company_id": loc_cid,
+                "before": {
+                    "location_saas_mode": loc_mode,
+                    "metadata_saas_mode": meta_mode,
+                    "payment_pending_reason": payment_pending_reason,
+                    "preserved_saas_settings_keys": sorted(existing_saas.keys()),
+                },
+                "already_released": already_released,
+                "requests": {
+                    "location_metadata": {
+                        "method": "PUT",
+                        "path": f"/saas-api/location-metadata/{lid}",
+                        "payload": metadata_payload,
+                    },
+                    "location_saas_settings": {
+                        "method": "PUT",
+                        "path": f"/locations/{lid}",
+                        "payload": location_payload,
+                    },
+                },
+            }
+        )
+
+    plan_core = {
+        "resource": "saas_hold",
+        "action": "release_saas_hold",
+        "company_id": cid,
+        "target_count": len(targets),
+        "targets": targets,
+    }
+    return {**plan_core, "sha256": plan_digest(plan_core)}
+
+
+def apply_saas_hold_release_plan(
+    backend: BackendClient,
+    plan: dict[str, Any],
+    *,
+    confirm_plan: str,
+) -> dict[str, Any]:
+    if confirm_plan != plan.get("sha256"):
+        raise HighLevelError("--confirm-plan hash does not match the current preview state; re-run preview.")
+
+    completed_steps: list[str] = []
+    results = []
+    current_lid: str | None = None
+    try:
+        for target in plan.get("targets", []):
+            lid = valid_id(target["location_id"])
+            current_lid = lid
+            reqs = target["requests"]
+            meta_req = reqs["location_metadata"]
+            backend.request(meta_req["method"], meta_req["path"], body=meta_req["payload"])
+            completed_steps.append(f"location_metadata:{lid}")
+
+            loc_req = reqs["location_saas_settings"]
+            backend.request(loc_req["method"], loc_req["path"], body=loc_req["payload"])
+            completed_steps.append(f"location_saas_settings:{lid}")
+
+            def _readback_state() -> tuple[str, str, Any, bool]:
+                l_res = backend.request("GET", f"/locations/{lid}")
+                l_obj = l_res.get("location", l_res) if isinstance(l_res, dict) else {}
+                l_saas = (
+                    (l_obj.get("settings") or {}).get("saasSettings")
+                    if isinstance(l_obj, dict) and isinstance(l_obj.get("settings"), dict)
+                    else {}
+                )
+                l_mode = str((l_saas or {}).get("saasMode") or "not_activated")
+                m_res = backend.request("GET", f"/saas-api/location-metadata/{lid}")
+                m_obj = m_res.get("data", m_res) if isinstance(m_res, dict) else {}
+                m_mode = str((m_obj or {}).get("saasMode") or "not_activated")
+                m_reason = (m_obj or {}).get("paymentPendingReason")
+                ok = l_mode == "not_activated" and m_mode == "not_activated" and m_reason is None
+                return l_mode, m_mode, m_reason, ok
+
+            l_mode, m_mode, m_reason, verified = _readback_state()
+            for _ in range(4):
+                if verified:
+                    break
+                time.sleep(0.8)
+                l_mode, m_mode, m_reason, verified = _readback_state()
+
+            if not verified:
+                raise HighLevelError(
+                    f"SaaS hold release readback failed for location {lid} "
+                    f"(location_saas_mode={l_mode}, metadata_saas_mode={m_mode}, payment_pending_reason={m_reason})."
+                )
+            completed_steps.append(f"verify_readback:{lid}")
+            results.append(
+                {
+                    "location_id": lid,
+                    "location_name": target.get("location_name"),
+                    "location_saas_mode": l_mode,
+                    "metadata_saas_mode": m_mode,
+                    "payment_pending_reason": m_reason,
+                    "hold_pending": False,
+                    "verified": True,
+                }
+            )
+    except HighLevelError as exc:
+        err = HighLevelError(f"{exc} (location_id={current_lid}, completed_steps={completed_steps})")
+        err.completed_steps = list(completed_steps)  # type: ignore[attr-defined]
+        err.location_id = current_lid  # type: ignore[attr-defined]
+        raise err from None
+
+    return {
+        "mode": "applied",
+        "action": "release_saas_hold",
+        "company_id": plan.get("company_id"),
+        "count": len(results),
+        "completed_steps": completed_steps,
         "verified": True,
         "results": results,
     }
@@ -1540,6 +2312,7 @@ def live_agency_audit(
             "dashboards_audited": len(dash_summary["dashboards"]),
             "smtp_locations_audited": len(smtp_summary["locations"]),
             "rebilling_locations_audited": len(rebill_summary["locations"]),
+            "rebilling_hold_pending_count": rebill_summary.get("hold_pending_count", 0),
             "issue_count": len(issues),
         },
         "issues": issues,
@@ -2261,6 +3034,8 @@ def make_location_full_unnerf_plan(
     email: str | None = None,
     company_id: str | None = None,
     markup: int = 5,
+    no_hold: bool = False,
+    exclude_location_ids: list[str] | None = None,
 ) -> dict[str, Any]:
     """Build a single 5-layer governance un-nerf plan (location flags, user scopes + alias, dashboards RBAC, Custom SMTP, and 4-store rebilling)."""
     cid = _require_company_id(backend, company_id)
@@ -2278,6 +3053,7 @@ def make_location_full_unnerf_plan(
     if not clean_locs:
         raise HighLevelError("Pass --location-id or --location-ids.")
 
+    excluded_ids = _resolve_excluded_rebilling_location_ids(backend, exclude_location_ids)
     loc_plans = [
         make_location_unnerf_plan(backend, location_id=lid, company_id=cid)
         for lid in clean_locs
@@ -2291,7 +3067,15 @@ def make_location_full_unnerf_plan(
         for lid in clean_locs
     ]
     rebill_plans = [
-        make_rebilling_sync_plan(backend, location_id=lid, company_id=cid, markup=markup)
+        make_rebilling_sync_plan(
+            backend,
+            location_id=lid,
+            company_id=cid,
+            markup=markup,
+            enable_hold_if_needed=not bool(no_hold),
+            no_hold=bool(no_hold),
+            exclude_location_ids=excluded_ids,
+        )
         for lid in clean_locs
     ]
 
@@ -2313,7 +3097,12 @@ def make_location_full_unnerf_plan(
                     continue
                 uid = str(u.get("id") or "")
                 uem = str(u.get("email") or "").strip().lower()
-                if uid != primary_plan["user_id"] and _canonical_base_email(uem) == base_em:
+                if (
+                    uid != primary_plan["user_id"]
+                    and _canonical_base_email(uem) == base_em
+                    and u.get("type") == "account"
+                    and u.get("role") == "admin"
+                ):
                     user_plans.append(
                         make_user_unnerf_plan(
                             backend,
@@ -2329,6 +3118,8 @@ def make_location_full_unnerf_plan(
         "company_id": cid,
         "location_ids": clean_locs,
         "markup": int(markup),
+        "no_hold": bool(no_hold),
+        "excluded_rebilling_location_ids": [lid for lid in clean_locs if lid in set(excluded_ids)],
         "layers": {
             "layer_1_location_permissions": loc_plans,
             "layer_2_user_scopes": user_plans,
@@ -2765,7 +3556,7 @@ def make_location_create_plan(
     payload: dict[str, Any] = {
         "companyId": cid,
         "name": clean_name,
-        "country": (country or src_loc.get("country") or "US").strip(),
+        "country": _normalize_country_code(country or src_loc.get("country"), default="US"),
         "timezone": (timezone or src_loc.get("timezone") or "America/New_York").strip(),
         "email": clean_email,
         "phone": (phone or src_loc.get("phone") or "").strip(),
@@ -2781,6 +3572,8 @@ def make_location_create_plan(
             "disableContactTimezone": False,
         },
     }
+    payload.pop("firstName", None)
+    payload.pop("lastName", None)
     plan_core = {
         "resource": "location",
         "action": "create_location",
@@ -2821,6 +3614,462 @@ def apply_location_create_plan(
     }
 
 
+def make_location_provision_plan(
+    backend: BackendClient,
+    *,
+    name: str,
+    email: str | None = None,
+    phone: str | None = None,
+    website: str | None = None,
+    address: str | None = None,
+    city: str | None = None,
+    state: str | None = None,
+    postal_code: str | None = None,
+    country: str | None = None,
+    timezone: str | None = None,
+    from_location_id: str | None = None,
+    owner_email: str | None = None,
+    owner_first_name: str | None = None,
+    owner_last_name: str | None = None,
+    owner_name: str | None = None,
+    allow_alias_fallback: bool = False,
+    alias_tag: str = "ghl",
+    no_hold: bool = False,
+    exclude_location_ids: list[str] | None = None,
+    markup: int = 5,
+    create_pit: bool = False,
+    pit_name: str | None = None,
+    pit_description: str = "",
+    save_profile: str | None = None,
+    set_default_profile: bool = False,
+    company_id: str | None = None,
+) -> dict[str, Any]:
+    """Build a preview-first 1-command blank sub-account provisioning plan (POST /locations/ -> optional Stripe hold -> Account/Admin user -> 5-layer unnerf -> optional PIT -> multi-layer readback)."""
+    cid = _require_company_id(backend, company_id)
+    clean_name = (name or "").strip()
+    if not clean_name or len(clean_name) > 120:
+        raise HighLevelError("Provide a non-empty --name of at most 120 characters.")
+
+    if (save_profile or set_default_profile) and not create_pit:
+        raise HighLevelError("--save-profile and --set-default-profile require --create-pit.")
+
+    # Step (a) preflight: exact-name collision check first
+    existing_locs = list_agency_locations(backend, company_id=cid)["locations"]
+    collision = next(
+        (
+            loc
+            for loc in existing_locs
+            if str(loc.get("name") or "").strip().lower() == clean_name.lower()
+        ),
+        None,
+    )
+    if collision is not None:
+        raise HighLevelError(
+            f"Sub-account named '{clean_name}' already exists (location_id={collision['id']}); "
+            "choose a unique --name or inspect the existing sub-account."
+        )
+
+    effective_loc_email = (email or "").strip() or ((owner_email or "").strip() if not from_location_id else "")
+    loc_create_plan = make_location_create_plan(
+        backend,
+        name=clean_name,
+        email=effective_loc_email or None,
+        phone=phone,
+        website=website,
+        address=address,
+        city=city,
+        state=state,
+        postal_code=postal_code,
+        country=country,
+        timezone=timezone,
+        from_location_id=from_location_id,
+        company_id=cid,
+    )
+    loc_request = loc_create_plan["proposed_request"]
+    loc_payload = dict(loc_request["payload"])
+    loc_payload.pop("firstName", None)
+    loc_payload.pop("lastName", None)
+    loc_request = {**loc_request, "payload": loc_payload}
+
+    # Step (b) preflight: rebilling hold & exclusion guard
+    excluded_ids = _resolve_excluded_rebilling_location_ids(backend, exclude_location_ids)
+    stripe_connect_id = ""
+    hold_skip_reason: str | None = None
+    if no_hold:
+        hold_skip_reason = "no_hold_flag"
+    else:
+        try:
+            comp_res = backend.request("GET", f"/companies/{cid}")
+            comp = comp_res.get("company", comp_res) if isinstance(comp_res, dict) else {}
+            stripe_connect_id = str(comp.get("stripeConnectId") or "").strip()
+        except HighLevelError:
+            stripe_connect_id = ""
+        if not stripe_connect_id:
+            hold_skip_reason = "company_missing_stripe_connect_id"
+
+    # Step (c) preflight: owner Account/Admin user
+    owner_plan: dict[str, Any] | None = None
+    if owner_email and owner_email.strip():
+        clean_owner_email = _validate_email(owner_email, label="--owner-email")
+        directory = list_agency_users(backend, company_id=cid)["users"]
+        active_users = [u for u in directory if not u.get("deleted")]
+        exact_matches = [
+            u for u in active_users if str(u.get("email") or "").strip().lower() == clean_owner_email
+        ]
+        if len(exact_matches) > 1:
+            raise HighLevelError(
+                f"Ambiguous existing user records for --owner-email '{clean_owner_email}' ({len(exact_matches)} active matches)."
+            )
+        clean_tag = (alias_tag or "ghl").strip().lstrip("+")
+        alias_fallback_email: str | None = None
+        if allow_alias_fallback:
+            candidate_alias = _build_alias_email(clean_owner_email, alias_tag=clean_tag)
+            if candidate_alias != clean_owner_email:
+                alias_fallback_email = candidate_alias
+                alias_matches = [
+                    u
+                    for u in active_users
+                    if str(u.get("email") or "").strip().lower() == alias_fallback_email
+                ]
+                if len(alias_matches) > 1:
+                    raise HighLevelError(
+                        f"Ambiguous existing user records for fallback alias '{alias_fallback_email}' ({len(alias_matches)} active matches)."
+                    )
+                if len(alias_matches) == 1 and (
+                    alias_matches[0].get("type") != "account" or alias_matches[0].get("role") != "admin"
+                ):
+                    raise HighLevelError(
+                        f"Existing fallback alias user '{alias_fallback_email}' ({alias_matches[0]['id']}) is not Account/Admin; refusing modification."
+                    )
+
+        if len(exact_matches) == 1:
+            existing = exact_matches[0]
+            if existing.get("type") != "account" or existing.get("role") != "admin":
+                raise HighLevelError(
+                    f"Existing user '{clean_owner_email}' ({existing['id']}) has type={existing.get('type')!r}, "
+                    f"role={existing.get('role')!r}; refusing to modify non-Account/Admin user."
+                )
+            owner_plan = {
+                "mode": "attach_and_unnerf_existing",
+                "existing_user_id": valid_id(str(existing["id"])),
+                "email": clean_owner_email,
+                "type": "account",
+                "role": "admin",
+                "allow_alias_fallback": bool(allow_alias_fallback),
+                "alias_tag": clean_tag,
+                "alias_fallback_email": alias_fallback_email,
+            }
+        else:
+            first, last, full_name = _resolve_user_names(
+                owner_first_name, owner_last_name, owner_name
+            )
+            owner_plan = {
+                "mode": "create_new_user",
+                "existing_user_id": None,
+                "email": clean_owner_email,
+                "first_name": first,
+                "last_name": last,
+                "name": full_name,
+                "type": "account",
+                "role": "admin",
+                "allow_alias_fallback": bool(allow_alias_fallback),
+                "alias_tag": clean_tag,
+                "alias_fallback_email": alias_fallback_email,
+            }
+
+    expected_markup = int(markup)
+    plan_core = {
+        "resource": "location_provision",
+        "action": "provision_location",
+        "company_id": cid,
+        "name": clean_name,
+        "from_location_id": valid_id(from_location_id) if from_location_id else None,
+        "location_create_request": loc_request,
+        "stripe_hold": {
+            "enabled": bool(not no_hold and stripe_connect_id),
+            "no_hold": bool(no_hold),
+            "stripe_connect_id": stripe_connect_id or None,
+            "skip_reason": hold_skip_reason,
+            "exclude_location_ids": excluded_ids,
+        },
+        "owner_user": owner_plan,
+        "governance": {
+            "full_5_layer_unnerf": True,
+            "markup": expected_markup,
+            "ui_multiplier": markup_to_multiplier(expected_markup),
+            "no_hold": bool(no_hold),
+            "exclude_location_ids": excluded_ids,
+        },
+        "pit": {
+            "create_pit": bool(create_pit),
+            "name": (pit_name or f"{clean_name} Agent Integration").strip(),
+            "description": (pit_description or "Provisioned by legends-gohighlevel location-provision").strip(),
+            "save_profile": (save_profile or "").strip() or None,
+            "set_default_profile": bool(set_default_profile),
+        },
+    }
+    return {**plan_core, "sha256": plan_digest(plan_core)}
+
+
+def apply_location_provision_plan(
+    backend: BackendClient,
+    plan: dict[str, Any],
+    *,
+    confirm_plan: str,
+) -> dict[str, Any]:
+    if confirm_plan != plan.get("sha256"):
+        raise HighLevelError("--confirm-plan hash does not match the current preview state; re-run preview.")
+
+    cid = valid_id(str(plan["company_id"]))
+    completed_steps: list[str] = []
+    location_id: str | None = None
+    hold_result: dict[str, Any] = {"action": "skipped", "saas_mode": "not_activated"}
+    owner_result: dict[str, Any] | None = None
+    unnerf_result: dict[str, Any] | None = None
+    pit_result: dict[str, Any] | None = None
+    readback_summary: dict[str, Any] = {}
+
+    try:
+        # Step (a): Create blank sub-account strictly omitting firstName/lastName
+        loc_req = plan["location_create_request"]
+        loc_payload = dict(loc_req["payload"])
+        if "firstName" in loc_payload or "lastName" in loc_payload:
+            raise HighLevelError("POST /locations/ payload must not include firstName or lastName.")
+        loc_res = backend.request(loc_req["method"], loc_req["path"], body=loc_payload)
+        loc_obj = loc_res.get("location", loc_res) if isinstance(loc_res, dict) else {}
+        raw_lid = str(loc_obj.get("id") or loc_obj.get("_id") or "") if isinstance(loc_obj, dict) else ""
+        if not raw_lid:
+            raise HighLevelError("Sub-account creation did not return a valid location ID.")
+        location_id = valid_id(raw_lid)
+        completed_steps.append(f"create_location:{location_id}")
+
+        # Step (b): Optional Stripe SaaS rebilling hold with duplicate Stripe customer guard
+        hold_cfg = plan.get("stripe_hold") or {}
+        excluded_set = set(hold_cfg.get("exclude_location_ids") or [])
+        no_hold = bool(hold_cfg.get("no_hold", False))
+        stripe_connect_id = str(hold_cfg.get("stripe_connect_id") or "").strip()
+
+        live_loc_res = backend.request("GET", f"/locations/{location_id}")
+        live_loc = live_loc_res.get("location", live_loc_res) if isinstance(live_loc_res, dict) else {}
+        live_saas = (
+            (live_loc.get("settings") or {}).get("saasSettings")
+            if isinstance(live_loc, dict) and isinstance(live_loc.get("settings"), dict)
+            else {}
+        )
+        live_meta_res = backend.request("GET", f"/saas-api/location-metadata/{location_id}")
+        live_meta = live_meta_res.get("data", live_meta_res) if isinstance(live_meta_res, dict) else {}
+        current_saas_mode = str(
+            (live_saas or {}).get("saasMode")
+            or (live_meta or {}).get("saasMode")
+            or "not_activated"
+        )
+        existing_stripe_cus = str(
+            (live_saas or {}).get("stripeCustomerId")
+            or (live_meta or {}).get("stripeCustomerId")
+            or ""
+        ).strip()
+
+        if no_hold or location_id in excluded_set:
+            skip_reason = "excluded_rebilling_location_id" if location_id in excluded_set else "no_hold"
+            hold_result = {
+                "action": "skipped",
+                "reason": skip_reason,
+                "saas_mode": current_saas_mode,
+                "stripe_customer_id": existing_stripe_cus or None,
+            }
+            completed_steps.append(f"saas_hold_skipped:{location_id}")
+        elif current_saas_mode in {"setup_pending", "activated"} or existing_stripe_cus:
+            if current_saas_mode != "activated":
+                backend.request("PUT", f"/saas-api/saas-config/allow-attach-rebilling/{location_id}", body={})
+            hold_result = {
+                "action": "reused_existing_stripe_customer",
+                "saas_mode": current_saas_mode,
+                "stripe_customer_id": existing_stripe_cus or None,
+            }
+            completed_steps.append(f"saas_hold_reused:{location_id}")
+        elif stripe_connect_id:
+            backend.request(
+                "POST",
+                f"/saas_service/saas-config/{location_id}/enable-saas",
+                body={
+                    "stripeAccountId": stripe_connect_id,
+                    "name": loc_payload["name"],
+                    "email": loc_payload["email"],
+                    "companyId": cid,
+                    "description": "Stripe Customer Setup",
+                },
+            )
+            backend.request("PUT", f"/saas-api/saas-config/allow-attach-rebilling/{location_id}", body={})
+            hold_result = {
+                "action": "enabled_saas_hold",
+                "saas_mode": "setup_pending",
+                "stripe_connect_id": stripe_connect_id,
+            }
+            completed_steps.append(f"saas_hold_enabled:{location_id}")
+        else:
+            hold_result = {
+                "action": "skipped",
+                "reason": "company_missing_stripe_connect_id",
+                "saas_mode": current_saas_mode,
+            }
+            completed_steps.append(f"saas_hold_skipped:{location_id}")
+
+        # Step (c): Create or attach & un-nerf Account/Admin user
+        owner_cfg = plan.get("owner_user")
+        owner_user_id: str | None = None
+        if isinstance(owner_cfg, dict):
+            if owner_cfg.get("mode") == "attach_and_unnerf_existing":
+                u_plan = make_user_unnerf_plan(
+                    backend,
+                    user_id=str(owner_cfg["existing_user_id"]),
+                    company_id=cid,
+                    add_location_ids=[location_id],
+                )
+                u_res = apply_user_unnerf_plan(
+                    backend,
+                    u_plan,
+                    confirm_user=u_plan["user_id"],
+                    confirm_plan=u_plan["sha256"],
+                )
+                owner_user_id = valid_id(str(u_res["user_id"]))
+                owner_result = {
+                    "action": "attached_existing_user",
+                    "user_id": owner_user_id,
+                    "email": u_res["email"],
+                    "alias_fallback_used": False,
+                    "verified": True,
+                }
+                completed_steps.append(f"owner_user_attached:{owner_user_id}")
+            else:
+                u_plan = make_user_create_plan(
+                    backend,
+                    email=str(owner_cfg["email"]),
+                    first_name=owner_cfg.get("first_name"),
+                    last_name=owner_cfg.get("last_name"),
+                    name=owner_cfg.get("name"),
+                    location_ids=[location_id],
+                    user_type="account",
+                    role="admin",
+                    allow_alias_fallback=bool(owner_cfg.get("allow_alias_fallback", False)),
+                    alias_tag=str(owner_cfg.get("alias_tag") or "ghl"),
+                    attach_if_exists=True,
+                    company_id=cid,
+                )
+                u_res = apply_user_create_plan(
+                    backend,
+                    u_plan,
+                    confirm_plan=u_plan["sha256"],
+                )
+                owner_user_id = valid_id(str(u_res["user_id"]))
+                owner_result = {
+                    "action": u_res["action"],
+                    "user_id": owner_user_id,
+                    "requested_email": u_res["requested_email"],
+                    "email": u_res["email"],
+                    "alias_fallback_used": bool(u_res.get("alias_fallback_used")),
+                    "verified": True,
+                }
+                completed_steps.append(f"owner_user_created:{owner_user_id}")
+
+        # Step (d): 5-layer governance un-nerf (respecting hold/no-hold and never double-calling enable-saas)
+        gov_cfg = plan.get("governance") or {}
+        expected_markup = int(gov_cfg.get("markup", 5))
+        unnerf_plan = make_location_full_unnerf_plan(
+            backend,
+            location_ids=[location_id],
+            user_id=owner_user_id,
+            company_id=cid,
+            markup=expected_markup,
+            no_hold=True,
+            exclude_location_ids=gov_cfg.get("exclude_location_ids"),
+        )
+        unnerf_result = apply_location_full_unnerf_plan(
+            backend,
+            unnerf_plan,
+            confirm_plan=unnerf_plan["sha256"],
+        )
+        completed_steps.append(f"full_5_layer_unnerf:{location_id}")
+
+        # Step (e): Optional PIT minting
+        pit_cfg = plan.get("pit") or {}
+        if pit_cfg.get("create_pit"):
+            pit_plan = make_pit_create_plan(
+                backend,
+                location_id=location_id,
+                name=str(pit_cfg.get("name") or f"{plan['name']} Agent Integration"),
+                description=str(pit_cfg.get("description") or ""),
+                save_profile=pit_cfg.get("save_profile"),
+                set_default_profile=bool(pit_cfg.get("set_default_profile")),
+            )
+            pit_result = apply_pit_create_plan(
+                backend,
+                pit_plan,
+                confirm_plan=pit_plan["sha256"],
+            )
+            completed_steps.append(f"create_pit:{pit_result['integration_id']}")
+
+        # Step (f): Full multi-layer readback verification
+        loc_rb = list_agency_locations(backend, location_id=location_id)["location"]
+        dash_rb = inspect_dashboard_permissions(backend, location_id=location_id, company_id=cid)
+        smtp_rb = inspect_smtp_status(backend, location_id=location_id, company_id=cid)
+        rebill_rb = inspect_rebilling_status(
+            backend,
+            location_id=location_id,
+            company_id=cid,
+            markup=expected_markup,
+            exclude_location_ids=gov_cfg.get("exclude_location_ids"),
+        )
+        rebill_loc_rb = rebill_rb["locations"][0] if rebill_rb.get("locations") else {}
+        user_rb = inspect_user(backend, user_id=owner_user_id, company_id=cid)["user"] if owner_user_id else None
+
+        is_excluded = location_id in excluded_set
+        loc_ok = bool(loc_rb.get("permissions_healthy"))
+        dash_ok = bool(dash_rb.get("ok"))
+        smtp_ok = bool(smtp_rb.get("ok"))
+        rebill_ok = True if is_excluded else bool(rebill_loc_rb.get("healthy"))
+        user_ok = (
+            True
+            if user_rb is None
+            else (bool(user_rb.get("healthy")) and location_id in (user_rb.get("location_ids") or []))
+        )
+        readback_summary = {
+            "location_permissions_healthy": loc_ok,
+            "user_scopes_healthy": user_ok,
+            "dashboards_healthy": dash_ok,
+            "custom_smtp_unlocked": smtp_ok,
+            "rebilling_healthy": rebill_ok,
+            "saas_mode": rebill_loc_rb.get("saas_mode"),
+            "hold_pending": rebill_loc_rb.get("hold_pending"),
+        }
+        if not (loc_ok and dash_ok and smtp_ok and rebill_ok and user_ok):
+            raise HighLevelError(
+                f"Multi-layer readback verification failed for location {location_id}: {readback_summary}"
+            )
+        completed_steps.append(f"verify_readback:{location_id}")
+    except HighLevelError as exc:
+        err = HighLevelError(
+            f"{exc} (location_id={location_id}, completed_steps={completed_steps})"
+        )
+        err.completed_steps = list(completed_steps)  # type: ignore[attr-defined]
+        err.location_id = location_id  # type: ignore[attr-defined]
+        raise err from None
+
+    return {
+        "mode": "applied",
+        "action": "provision_location",
+        "company_id": cid,
+        "location_id": location_id,
+        "name": plan["name"],
+        "hold": hold_result,
+        "owner_user": owner_result,
+        "full_unnerf_verified": bool(unnerf_result and unnerf_result.get("verified")),
+        "pit": pit_result,
+        "readback": readback_summary,
+        "completed_steps": completed_steps,
+        "verified": True,
+    }
+
+
 def make_location_batch_clone_plan(
     backend: BackendClient,
     *,
@@ -2832,10 +4081,12 @@ def make_location_batch_clone_plan(
     draft_workflows: bool = True,
     full_unnerf: bool = True,
     markup: int = 5,
+    no_hold: bool = False,
+    exclude_location_ids: list[str] | None = None,
     create_pits: bool = False,
     company_id: str | None = None,
 ) -> dict[str, Any]:
-    """Build a 1-command multi-sub-account batch clone plan (create locations -> push V2 snapshot -> draft workflows -> 5-layer unnerf + Stripe hold -> audit)."""
+    """Build a 1-command multi-sub-account batch clone plan (create locations -> push V2 snapshot -> draft workflows -> 5-layer unnerf + optional Stripe hold -> audit)."""
     cid = _require_company_id(backend, company_id)
     src_lid = valid_id(source_location_id)
     clean_names = [n.strip() for n in names if n and n.strip()]
@@ -2853,6 +4104,7 @@ def make_location_batch_clone_plan(
         snap_info = inspect_agency_snapshot(backend, snapshot_id=resolved_snapshot_id, company_id=cid)
         snapshot_name = snap_info.get("name") or (snap_info.get("snapshot") or {}).get("name")
 
+    excluded_ids = _resolve_excluded_rebilling_location_ids(backend, exclude_location_ids)
     create_plans = [
         make_location_create_plan(
             backend,
@@ -2878,6 +4130,8 @@ def make_location_batch_clone_plan(
         "draft_workflows": bool(draft_workflows),
         "full_unnerf": bool(full_unnerf),
         "markup": int(markup),
+        "no_hold": bool(no_hold),
+        "exclude_location_ids": excluded_ids,
         "create_pits": bool(create_pits),
         "create_requests": create_plans,
     }
@@ -2957,6 +4211,8 @@ def apply_location_batch_clone_plan(
             email=plan.get("assign_email"),
             company_id=cid,
             markup=int(plan.get("markup", 5)),
+            no_hold=bool(plan.get("no_hold", False)),
+            exclude_location_ids=plan.get("exclude_location_ids"),
         )
         unnerf_applied = apply_location_full_unnerf_plan(
             backend,

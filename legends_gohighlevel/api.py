@@ -121,6 +121,7 @@ ALLOWED_BACKEND_PATHS = (
     re.compile(r"/snapshots/share/v2/link\Z"),
     re.compile(r"/oauth/static/scopes\Z"),
     re.compile(r"/marketplace/private-integration/location/[A-Za-z0-9_-]{8,64}(?:/(?:integration/)?[A-Za-z0-9_-]{8,64})?\Z"),
+    re.compile(r"/users/?\Z"),
     re.compile(r"/users/search\Z"),
     re.compile(r"/users/permissions\Z"),
     re.compile(r"/users/[A-Za-z0-9_-]{8,64}\Z"),
@@ -175,7 +176,8 @@ ALLOWED_BACKEND_WRITE_PATHS = (
     re.compile(r"/snapshots/snapshot-push/v2/[A-Za-z0-9_-]{8,64}/set_assets_to_locations\Z"),
     re.compile(r"/snapshots/share/v2/link\Z"),
     re.compile(r"/marketplace/private-integration/location/[A-Za-z0-9_-]{8,64}(?:/(?:integration/)?[A-Za-z0-9_-]{8,64})?\Z"),
-    re.compile(r"/users/[A-Za-z0-9_-]{8,64}\Z"),
+    re.compile(r"/users/?\Z"),
+    re.compile(r"/users/(?!permissions\Z|search\Z)[A-Za-z0-9_-]{8,64}\Z"),
     re.compile(r"/reporting/dashboards/[A-Za-z0-9_-]{8,64}/permissions\Z"),
     re.compile(r"/reporting/dashboards/[A-Za-z0-9_-]{8,64}/duplicate\Z"),
     re.compile(r"/email-isv/Setting/feature/company/[A-Za-z0-9_-]{8,64}\Z"),
@@ -586,6 +588,23 @@ def agency_config_path() -> Path:
     return candidate
 
 
+def _parse_id_list(raw: Any) -> list[str]:
+    if raw is None:
+        return []
+    items: list[str] = []
+    if isinstance(raw, str):
+        candidates = [part.strip() for part in raw.split(",") if part.strip()]
+    elif isinstance(raw, (list, tuple, set)):
+        candidates = [str(part).strip() for part in raw if str(part).strip()]
+    else:
+        raise HighLevelError("Expected a list or comma-separated string of HighLevel location IDs.")
+    for cand in candidates:
+        lid = valid_id(cand)
+        if lid not in items:
+            items.append(lid)
+    return items
+
+
 def load_agency_config() -> dict[str, Any]:
     cfg_path = agency_config_path()
     file_cfg = _read_safe_json_dict(cfg_path)
@@ -602,6 +621,9 @@ def load_agency_config() -> dict[str, Any]:
         or file_cfg.get("worker_user_id")
         or ""
     )
+    excluded_from_file = _parse_id_list(file_cfg.get("excluded_rebilling_location_ids"))
+    excluded_from_env = _parse_id_list(os.environ.get("GHL_EXCLUDED_REBILLING_LOCATION_IDS"))
+    excluded_rebilling_location_ids = list(dict.fromkeys([*excluded_from_file, *excluded_from_env]))
     return {
         "config_path": str(cfg_path),
         "config_file_present": cfg_path.is_file(),
@@ -609,6 +631,7 @@ def load_agency_config() -> dict[str, Any]:
         "worker_ssh": str(worker_ssh).strip(),
         "worker_container": str(worker_container).strip(),
         "worker_user_id": str(worker_user_id).strip(),
+        "excluded_rebilling_location_ids": excluded_rebilling_location_ids,
         "token_env_present": bool(os.environ.get("GHL_TOKEN_ID")),
     }
 
@@ -854,6 +877,9 @@ class BackendClient:
         cfg = load_agency_config()
         raw_company = company_id if company_id is not None else cfg["company_id"]
         self.company_id = valid_id(raw_company) if raw_company else ""
+        self.excluded_rebilling_location_ids: list[str] = list(
+            cfg.get("excluded_rebilling_location_ids") or []
+        )
 
         raw_tok = token_id if token_id is not None else os.environ.get("GHL_TOKEN_ID")
         ssh_target = worker_ssh if worker_ssh is not None else cfg["worker_ssh"]
@@ -954,8 +980,25 @@ class BackendClient:
                 return {"ok": True, "message": "OK"}
             result = json.loads(text_body)
         except urllib.error.HTTPError as exc:
+            err_hint = ""
+            if exc.code in {400, 409, 422}:
+                try:
+                    err_raw = exc.read(1024).decode("utf-8", errors="ignore").lower()
+                    if any(
+                        marker in err_raw
+                        for marker in (
+                            "already exists",
+                            "duplicate",
+                            "email is already",
+                            "email already",
+                            "user already",
+                        )
+                    ):
+                        err_hint = " (duplicate/email conflict)"
+                except Exception:
+                    pass
             raise HighLevelError(
-                f"HighLevel backend HTTP {exc.code} on {method} {path}; inspect worker token-id, "
+                f"HighLevel backend HTTP {exc.code}{err_hint} on {method} {path}; inspect worker token-id, "
                 "companyId, or payload schema. No automatic retry."
             ) from None
         except (urllib.error.URLError, TimeoutError, OSError):

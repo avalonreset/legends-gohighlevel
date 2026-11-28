@@ -2,12 +2,12 @@
   "schema": "legends.knowledge-pack/v1",
   "id": "gohighlevel",
   "module": "legends-gohighlevel",
-  "version": "0.3.7",
+  "version": "0.3.8",
   "entrypoint": "index.md",
   "files": [
     {
       "path": "agency-governance.md",
-      "sha256": "95951c583cec6aede82999dbb08a0777afdc3b03904a9c81668a8b3e3b5f9f2d"
+      "sha256": "9bc15f04507bad859f8f66c9536b3dd80bf60e918d3adce8d4c48c7d5a249613"
     },
     {
       "path": "authentication.md",
@@ -27,11 +27,11 @@
     },
     {
       "path": "internal-backend-and-dashboards.md",
-      "sha256": "c1eb7ca5743f31828daa925f91e81ca6104d085b90df0df71b565048faefa5a6"
+      "sha256": "110d44d5f66d86d8716fc5c7fdfc4b31f16e99b0af2f601c20bcb739e6e1d31a"
     },
     {
       "path": "sources.md",
-      "sha256": "6ae6be1e38b1185db949c2cd60cb875710dea9cf38c01cc40d2df4e78a26f766"
+      "sha256": "b716afd25c840549b85af6132228a64058b56768b83ee186884bbf2e2a7f316d"
     },
     {
       "path": "templates/change-receipt.md",
