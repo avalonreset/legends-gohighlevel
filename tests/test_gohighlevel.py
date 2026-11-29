@@ -1779,7 +1779,11 @@ class CrmAndMutationTests(unittest.TestCase):
             self.assertTrue(client._allowed_write_path(wp), f"Expected _allowed_write_path True for {wp}")
 
         self.assertFalse(client._allowed_write_path("/users/"))
-        self.assertFalse(client._allowed_write_path("/products/"))
+        self.assertFalse(client._allowed_write_path("/payments/transactions"))
+        self.assertFalse(client._allowed_write_path("/forms/submissions"))
+        self.assertFalse(client._allowed_write_path("/surveys/submissions"))
+        self.assertTrue(client._allowed_write_path("/products/"))
+        self.assertTrue(client._allowed_write_path("/invoices/"))
 
         raw_err = "Failed with pit-abcdef1234567890 and Bearer secret_token_xyz123 and eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.c2lnbmF0dXJlMTIzNDU="
         scrubbed = scrub_secrets(raw_err)
@@ -2897,6 +2901,873 @@ class V038ProvisioningAndRebillingGuardTests(unittest.TestCase):
         self.assertFalse(payload["ok"])
         self.assertEqual(payload["user_id"], "usr_readback_9999")
         self.assertIn("usr_readback_9999", payload["error"])
+
+
+class V040ZeroFrictionSubaccountTests(unittest.TestCase):
+    def _make_v040_client(self):
+        class V040FakeClient:
+            def __init__(self, location_id: str = "loc_v040_12345678"):
+                self.location_id = location_id
+                self.auth_kind = "pit"
+                self.last_rate_limits = {
+                    "burst_limit": 100,
+                    "burst_remaining": 98,
+                    "burst_interval_ms": 10000,
+                    "daily_limit": 200000,
+                    "daily_remaining": 199950,
+                    "daily_reset_ms": 43200000,
+                }
+                self.calls: list[tuple[str, str, dict | None, dict | None]] = []
+                self.fail_paths: dict[tuple[str, str], HighLevelError] = {}
+                self.contacts: dict[str, dict] = {
+                    "cnt_12345678": {
+                        "id": "cnt_12345678",
+                        "type": "lead",
+                        "tags": ["vip"],
+                        "dateAdded": "2026-11-01T00:00:00Z",
+                        "dateUpdated": "2026-11-15T00:00:00Z",
+                        "dnd": False,
+                        "contactName": "Jane Doe",
+                        "firstName": "Jane",
+                        "lastName": "Doe",
+                        "email": "jane@example.com",
+                        "phone": "+15125550199",
+                        "companyName": "Acme LLC",
+                        "address1": "100 Main St",
+                        "city": "Austin",
+                        "state": "TX",
+                        "postalCode": "78701",
+                        "country": "US",
+                        "website": "https://example.com",
+                        "source": "webform",
+                        "assignedTo": "usr_12345678",
+                        "customFields": [{"id": "cf_score_01", "key": "contact.lead_score", "value": "92"}],
+                    }
+                }
+                self.notes: list[dict] = [{"id": "note_12345678", "body": "Initial call", "userId": "usr_12345678"}]
+                self.tasks: list[dict] = [{"id": "task_12345678", "title": "Follow up", "completed": False}]
+                self.opps: dict[str, dict] = {
+                    "opp_12345678": {
+                        "id": "opp_12345678",
+                        "name": "Deal Alpha",
+                        "pipelineId": "pip_12345678",
+                        "pipelineStageId": "stg_12345678",
+                        "status": "open",
+                        "monetaryValue": 2500.0,
+                        "contactId": "cnt_12345678",
+                    }
+                }
+                self.appointments: dict[str, dict] = {
+                    "evt_12345678": {
+                        "id": "evt_12345678",
+                        "calendarId": "cal_12345678",
+                        "contactId": "cnt_12345678",
+                        "title": "Intro Call",
+                        "appointmentStatus": "confirmed",
+                        "startTime": "2026-12-01T14:00:00Z",
+                        "endTime": "2026-12-01T14:30:00Z",
+                    }
+                }
+                self.conversations: dict[str, dict] = {
+                    "conv_12345678": {
+                        "id": "conv_12345678",
+                        "contactId": "cnt_12345678",
+                        "unreadCount": 2,
+                        "starred": False,
+                        "lastMessageDate": "2026-11-28T12:00:00Z",
+                    }
+                }
+                self.records: dict[str, dict] = {
+                    "rec_12345678": {
+                        "id": "rec_12345678",
+                        "objectKey": "custom_objects.vehicles",
+                        "properties": {"make": "Ford", "year": 2026},
+                    }
+                }
+                self.products: dict[str, dict] = {
+                    "prod_12345678": {
+                        "id": "prod_12345678",
+                        "name": "Existing Product",
+                        "productType": "DIGITAL",
+                        "availableInStore": True,
+                    }
+                }
+                self.invoices: dict[str, dict] = {
+                    "inv_12345678": {
+                        "id": "inv_12345678",
+                        "name": "Q4 Retainer",
+                        "status": "draft",
+                        "total": 1500,
+                        "currency": "USD",
+                    }
+                }
+                self.custom_values: list[dict] = [
+                    {"id": "cv_12345678", "name": "Brand URL", "fieldKey": "{{ custom_values.brand_url }}", "value": "https://oldbrand.example.com"}
+                ]
+                self.links: list[dict] = [
+                    {"id": "lnk_12345678", "name": "OldBrand CTA", "redirectTo": "https://oldbrand.example.com/go"}
+                ]
+                self.calendars: list[dict] = [
+                    {"id": "cal_12345678", "name": "OldBrand Booking", "slug": "oldbrand-booking", "calendarType": "event", "isActive": True}
+                ]
+
+            def request(self, method: str, path: str, body: dict | None = None, query: dict | None = None, version: str = API_VERSION) -> dict:
+                self.calls.append((method, path, body, query))
+                err = self.fail_paths.get((method, path))
+                if err is not None:
+                    raise err
+                if method == "GET" and path == f"/locations/{self.location_id}":
+                    return {
+                        "location": {
+                            "id": self.location_id,
+                            "name": "OldBrand Workspace",
+                            "email": "hello@oldbrand.example.com",
+                            "website": "https://oldbrand.example.com",
+                            "address": "100 Main St",
+                            "city": "Austin",
+                            "state": "TX",
+                            "postalCode": "78701",
+                            "timezone": "America/Chicago",
+                        }
+                    }
+                if method == "GET" and path == f"/locations/{self.location_id}/customValues":
+                    return {"customValues": [dict(x) for x in self.custom_values]}
+                if method == "PUT" and path.startswith(f"/locations/{self.location_id}/customValues/"):
+                    return {"customValue": body or {}}
+                if method == "GET" and path == f"/locations/{self.location_id}/customFields":
+                    return {"customFields": [{"id": "cf_12345678", "name": "Lead Score", "fieldKey": "contact.lead_score", "dataType": "NUMERICAL", "model": (query or {}).get("model", "contact")}]}
+                if method == "GET" and path == f"/locations/{self.location_id}/tags":
+                    return {"tags": [{"id": "tag_12345678", "name": "vip"}]}
+                if method == "GET" and path == "/links/":
+                    return {"links": [dict(x) for x in self.links]}
+                if method == "PUT" and path.startswith("/links/"):
+                    return {"link": body or {}}
+                if method == "GET" and path == "/calendars/":
+                    return {"calendars": [dict(x) for x in self.calendars]}
+                if method == "PUT" and path.startswith("/calendars/"):
+                    return {"calendar": body or {}}
+                if method == "GET" and path == "/calendars/cal_12345678/free-slots":
+                    return {"2026-12-01": {"slots": ["2026-12-01T14:00:00Z"]}}
+                if method == "GET" and path == "/calendars/events":
+                    return {"events": list(self.appointments.values())}
+                if method == "GET" and path.startswith("/calendars/events/appointments/"):
+                    eid = path.rsplit("/", 1)[-1]
+                    if eid not in self.appointments:
+                        raise HighLevelError("HighLevel HTTP 404", status_code=404)
+                    return {"appointment": dict(self.appointments[eid])}
+                if method == "PUT" and path.startswith("/calendars/events/appointments/"):
+                    eid = path.rsplit("/", 1)[-1]
+                    self.appointments[eid].update(body or {})
+                    return {"appointment": dict(self.appointments[eid])}
+                if method == "DELETE" and path.startswith("/calendars/events/"):
+                    eid = path.rsplit("/", 1)[-1]
+                    self.appointments.pop(eid, None)
+                    return {"succeeded": True}
+                if method == "GET" and path == "/contacts/":
+                    return {"contacts": list(self.contacts.values()), "meta": {"total": len(self.contacts), "startAfter": 1700000000000, "startAfterId": "cnt_12345678"}}
+                if method == "POST" and path == "/contacts/search":
+                    return {"contacts": list(self.contacts.values()), "total": len(self.contacts)}
+                if method == "POST" and path == "/contacts/upsert":
+                    cid = "cnt_12345678"
+                    self.contacts[cid].update(body or {})
+                    return {"contact": dict(self.contacts[cid]), "new": False}
+                if method == "GET" and path.startswith("/contacts/") and path.count("/") == 2:
+                    cid = path.rsplit("/", 1)[-1]
+                    if cid not in self.contacts:
+                        raise HighLevelError("HighLevel HTTP 404", status_code=404)
+                    return {"contact": dict(self.contacts[cid])}
+                if method == "PUT" and path.startswith("/contacts/") and path.count("/") == 2:
+                    cid = path.rsplit("/", 1)[-1]
+                    self.contacts[cid].update(body or {})
+                    return {"contact": dict(self.contacts[cid])}
+                if method == "DELETE" and path.startswith("/contacts/") and path.count("/") == 2:
+                    cid = path.rsplit("/", 1)[-1]
+                    self.contacts.pop(cid, None)
+                    return {"succeeded": True}
+                if method in {"POST", "DELETE"} and "/workflow/" in path:
+                    return {"succeeded": True}
+                if method == "GET" and path.endswith("/notes"):
+                    return {"notes": list(self.notes)}
+                if method == "DELETE" and "/notes/" in path:
+                    nid = path.rsplit("/", 1)[-1]
+                    self.notes = [n for n in self.notes if n["id"] != nid]
+                    return {"succeeded": True}
+                if method == "GET" and path.endswith("/tasks"):
+                    return {"tasks": list(self.tasks)}
+                if method == "DELETE" and "/tasks/" in path:
+                    tid = path.rsplit("/", 1)[-1]
+                    self.tasks = [t for t in self.tasks if t["id"] != tid]
+                    return {"succeeded": True}
+                if method == "GET" and path == "/opportunities/pipelines":
+                    return {"pipelines": [{"id": "pip_12345678", "name": "Main", "stages": []}]}
+                if method == "GET" and path == "/opportunities/search":
+                    return {"opportunities": list(self.opps.values()), "meta": {"total": len(self.opps), "currentPage": 1, "nextPage": 2}}
+                if method == "POST" and path in {"/opportunities/", "/opportunities/upsert"}:
+                    oid = "opp_created_99"
+                    created = {"id": oid, **(body or {})}
+                    self.opps[oid] = created
+                    return {"opportunity": created, "new": True}
+                if method == "GET" and path.startswith("/opportunities/"):
+                    oid = path.rsplit("/", 1)[-1]
+                    if oid not in self.opps:
+                        raise HighLevelError("HighLevel HTTP 404", status_code=404)
+                    return {"opportunity": dict(self.opps[oid])}
+                if method == "PUT" and path.endswith("/status"):
+                    oid = path.split("/")[2]
+                    self.opps[oid].update(body or {})
+                    return {"succeeded": True}
+                if method == "PUT" and path.startswith("/opportunities/"):
+                    oid = path.rsplit("/", 1)[-1]
+                    self.opps[oid].update(body or {})
+                    return {"opportunity": dict(self.opps[oid])}
+                if method == "DELETE" and path.startswith("/opportunities/"):
+                    oid = path.rsplit("/", 1)[-1]
+                    self.opps.pop(oid, None)
+                    return {"succeeded": True}
+                if method == "GET" and path == "/forms/":
+                    return {"forms": [{"id": "frm_12345678", "name": "Quote Form"}]}
+                if method == "GET" and path == "/forms/submissions":
+                    return {
+                        "submissions": [
+                            {
+                                "id": "sub_form_01",
+                                "contactId": "cnt_12345678",
+                                "formId": "frm_12345678",
+                                "createdAt": "2026-11-28T10:00:00Z",
+                                "name": "Jane Doe",
+                                "email": "jane@example.com",
+                                "others": {
+                                    "full_name": "Jane Doe",
+                                    "phone": "+15125550199",
+                                    "ip": "203.0.113.10",
+                                    "service_type": "Roofing",
+                                },
+                            }
+                        ],
+                        "meta": {"total": 1, "currentPage": 1, "nextPage": None, "prevPage": None},
+                    }
+                if method == "GET" and path == "/surveys/":
+                    return {"surveys": [{"id": "srv_12345678", "name": "CSAT"}]}
+                if method == "GET" and path == "/surveys/submissions":
+                    return {
+                        "submissions": [
+                            {
+                                "id": "sub_surv_01",
+                                "contactId": "cnt_12345678",
+                                "surveyId": "srv_12345678",
+                                "createdAt": "2026-11-28T11:00:00Z",
+                                "name": "Jane Doe",
+                                "email": "jane@example.com",
+                                "others": {"first_name": "Jane", "nps_score": 10},
+                            }
+                        ],
+                        "meta": {"total": 1, "currentPage": 1, "nextPage": None, "prevPage": None},
+                    }
+                if method == "GET" and path == "/conversations/search":
+                    return {"conversations": list(self.conversations.values()), "total": 1}
+                if method == "GET" and path.startswith("/conversations/messages/email/"):
+                    return {"emailMessage": {"id": "eml_12345678", "conversationId": "conv_12345678", "contactId": "cnt_12345678", "direction": "inbound", "status": "delivered", "subject": "Private Subject", "body": "Secret email body", "html": "<p>Secret</p>"}}
+                if method == "GET" and path.startswith("/conversations/messages/"):
+                    return {"message": {"id": "msg_12345678", "conversationId": "conv_12345678", "contactId": "cnt_12345678", "type": "SMS", "direction": "inbound", "status": "delivered", "body": "Private SMS text"}}
+                if method == "GET" and path.startswith("/conversations/") and path.endswith("/messages"):
+                    return {"messages": {"messages": [{"id": "msg_12345678", "type": "SMS", "direction": "inbound", "body": "Hi"}], "lastMessageId": "msg_12345678", "nextPage": False}}
+                if method == "GET" and path.startswith("/conversations/"):
+                    cid = path.rsplit("/", 1)[-1]
+                    return {"conversation": dict(self.conversations[cid])}
+                if method == "PUT" and path.startswith("/conversations/"):
+                    cid = path.rsplit("/", 1)[-1]
+                    self.conversations[cid].update(body or {})
+                    return {"conversation": dict(self.conversations[cid])}
+                if method == "GET" and path == "/objects/":
+                    return {"objects": [{"id": "obj_12345678", "key": "custom_objects.vehicles"}]}
+                if method == "POST" and path.endswith("/records"):
+                    rid = "rec_created_99"
+                    self.records[rid] = {"id": rid, "objectKey": "custom_objects.vehicles", "properties": (body or {}).get("properties", {})}
+                    return {"record": dict(self.records[rid])}
+                if method == "GET" and "/records/" in path:
+                    rid = path.rsplit("/", 1)[-1]
+                    if rid not in self.records:
+                        raise HighLevelError("HighLevel HTTP 404", status_code=404)
+                    return {"record": dict(self.records[rid])}
+                if method == "PUT" and "/records/" in path:
+                    rid = path.rsplit("/", 1)[-1]
+                    self.records[rid]["properties"].update((body or {}).get("properties", {}))
+                    return {"record": dict(self.records[rid])}
+                if method == "DELETE" and "/records/" in path:
+                    rid = path.rsplit("/", 1)[-1]
+                    self.records.pop(rid, None)
+                    return {"succeeded": True}
+                if method == "GET" and path.startswith("/associations/relations/"):
+                    return {"relations": [{"id": "rel_12345678", "associationId": "asc_12345678", "firstRecordId": "cnt_12345678", "secondRecordId": "rec_12345678"}]}
+                if method == "POST" and path == "/associations/relations":
+                    return {"relation": {"id": "rel_created_99", **(body or {})}}
+                if method == "DELETE" and path.startswith("/associations/relations/"):
+                    return {"succeeded": True}
+                if method == "POST" and path == f"/social-media-posting/{self.location_id}/posts":
+                    return {"results": {"post": {"_id": "post_created_99", **(body or {})}}}
+                if method == "DELETE" and path.startswith(f"/social-media-posting/{self.location_id}/posts/"):
+                    return {"succeeded": True}
+                if method == "GET" and path == f"/social-media-posting/{self.location_id}/accounts":
+                    return {"results": {"accounts": [{"id": "acc_12345678", "platform": "linkedin"}]}}
+                if method == "POST" and path == "/products/":
+                    pid = "prod_created_99"
+                    self.products[pid] = {"id": pid, **(body or {})}
+                    return {"product": dict(self.products[pid])}
+                if method == "GET" and path.startswith("/products/"):
+                    pid = path.rsplit("/", 1)[-1]
+                    return {"product": dict(self.products[pid])}
+                if method == "PUT" and path.startswith("/products/"):
+                    pid = path.rsplit("/", 1)[-1]
+                    self.products[pid].update(body or {})
+                    return {"product": dict(self.products[pid])}
+                if method == "DELETE" and path.startswith("/products/"):
+                    pid = path.rsplit("/", 1)[-1]
+                    self.products.pop(pid, None)
+                    return {"succeeded": True}
+                if method == "POST" and path == "/invoices/":
+                    iid = "inv_created_99"
+                    self.invoices[iid] = {"id": iid, "status": "draft", **(body or {})}
+                    return {"invoice": dict(self.invoices[iid])}
+                if method == "GET" and path.startswith("/invoices/"):
+                    iid = path.rsplit("/", 1)[-1]
+                    return {"invoice": dict(self.invoices[iid])}
+                if method == "POST" and path.endswith("/send"):
+                    iid = path.split("/")[2]
+                    self.invoices[iid]["status"] = "sent"
+                    return {"invoice": dict(self.invoices[iid])}
+                if method == "POST" and path.endswith("/void"):
+                    iid = path.split("/")[2]
+                    self.invoices[iid]["status"] = "void"
+                    return {"invoice": dict(self.invoices[iid])}
+                if method == "GET" and path == "/workflows/":
+                    return {"workflows": [{"id": "wf_12345678", "name": "Welcome", "status": "published"}]}
+                if method == "GET" and path == "/funnels/funnel/list":
+                    return {"funnels": [{"_id": "fnl_12345678", "name": "Main"}]}
+                if method == "GET" and path == "/funnels/lookup/redirect/list":
+                    return {"data": []}
+                if method == "GET" and path == "/emails/builder":
+                    return {"builders": []}
+                if method == "GET" and path == "/voice-ai/agents":
+                    return {"agents": []}
+                if method == "GET" and path == "/conversation-ai/agents/search":
+                    return {"agents": []}
+                if method == "GET" and path == "/users/":
+                    return {"users": [{"id": "usr_12345678", "name": "Owner"}]}
+                raise AssertionError(f"Unexpected call: {method} {path} query={query} body={body}")
+
+        return V040FakeClient()
+
+    def test_transport_versions_rate_limit_daily_reset_and_error_sanitizer(self) -> None:
+        from legends_gohighlevel.api import API_VERSION_2021_04
+
+        c = Client(token="pit-1234567890abcdef", location_id="loc_v040_12345678")
+        # 1. Verify v0.4.0 path allowlists and agency-only exclusions
+        for p in (
+            "/contacts/search",
+            "/contacts/cnt_12345678/workflow/wf_12345678",
+            "/contacts/cnt_12345678/notes/note_12345678",
+            "/opportunities/",
+            "/opportunities/upsert",
+            "/opportunities/opp_12345678/status",
+            "/calendars/events/evt_12345678",
+            "/conversations/conv_12345678",
+            "/objects/custom_objects.vehicles/records",
+            "/objects/custom_objects.vehicles/records/rec_12345678",
+            "/associations/relations",
+            "/associations/relations/rel_12345678",
+            "/products/prod_12345678",
+            "/invoices/inv_12345678/send",
+            "/invoices/inv_12345678/void",
+        ):
+            self.assertTrue(c._allowed_path(p), f"Expected _allowed_path True for {p}")
+            self.assertTrue(c._allowed_write_path(p), f"Expected _allowed_write_path True for {p}")
+
+        for ro_p in ("/forms/submissions", "/surveys/submissions", "/conversations/messages/msg_12345678", "/conversations/messages/email/eml_12345678"):
+            self.assertTrue(c._allowed_path(ro_p), f"Expected read path allowed for {ro_p}")
+            self.assertFalse(c._allowed_write_path(ro_p), f"Expected write blocked for {ro_p}")
+
+        for blocked in ("/locations/", "/oauth/token", "/oauth/installedLocations", "/calendars/events/appointments"):
+            if blocked != "/calendars/events/appointments":
+                self.assertFalse(c._allowed_path(blocked), f"Expected agency/oauth path blocked: {blocked}")
+
+        # 2. Verify daily_reset_ms extraction
+        rl = c._extract_rate_limits({
+            "x-ratelimit-max": "100",
+            "x-ratelimit-remaining": "95",
+            "x-ratelimit-interval-milliseconds": "10000",
+            "x-ratelimit-limit-daily": "200000",
+            "x-ratelimit-daily-remaining": "199500",
+            "x-ratelimit-daily-reset": "54321",
+        })
+        self.assertEqual(rl["daily_reset_ms"], 54321)
+
+        # 3. Verify API_VERSION_2021_04 accepted and HTTPError classification + secret/PII scrubbing
+        class DummyResp:
+            def __init__(self):
+                self.headers = {"x-ratelimit-daily-reset": "12345"}
+            def read(self, n=-1):
+                return b'{"calendars": []}'
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+
+        with patch.object(c.opener, "open", return_value=DummyResp()):
+            res = c.request("GET", "/calendars/", version=API_VERSION_2021_04)
+            self.assertEqual(res, {"calendars": []})
+            self.assertEqual(c.last_rate_limits["daily_reset_ms"], 12345)
+
+        # 422 validation with reflected email, phone, and PIT token -> all scrubbed while preserving field hint
+        err_422_body = json.dumps({
+            "statusCode": 422,
+            "message": [
+                "Invalid email person@example.com or phone +15125550199 for pit-1234567890abcdef",
+                "pipelineId must be a string",
+            ],
+            "error": "Unprocessable Entity",
+        }).encode("utf-8")
+        http_422 = urllib.error.HTTPError("https://services.leadconnectorhq.com/contacts/upsert", 422, "Unprocessable Entity", {}, io.BytesIO(err_422_body))
+        with patch.object(c.opener, "open", side_effect=http_422):
+            with self.assertRaises(HighLevelError) as ctx_422:
+                c.request("POST", "/contacts/upsert", body={"locationId": c.location_id})
+        msg_422 = str(ctx_422.exception)
+        self.assertEqual(ctx_422.exception.status_code, 422)
+        self.assertEqual(ctx_422.exception.error_kind, "validation_error")
+        self.assertIn("pipelineId must be a string", msg_422)
+        self.assertIn("[REDACTED_EMAIL]", msg_422)
+        self.assertIn("[REDACTED_PHONE]", msg_422)
+        self.assertIn("[REDACTED]", msg_422)
+        self.assertNotIn("person@example.com", msg_422)
+        self.assertNotIn("+15125550199", msg_422)
+        self.assertNotIn("pit-1234567890abcdef", msg_422)
+
+        # 403 missing scope classification
+        err_403_scope = json.dumps({"statusCode": 403, "message": "The token is not authorized for this scope.", "error": "Forbidden"}).encode("utf-8")
+        http_403 = urllib.error.HTTPError("https://services.leadconnectorhq.com/forms/", 403, "Forbidden", {}, io.BytesIO(err_403_scope))
+        with patch.object(c.opener, "open", side_effect=http_403):
+            with self.assertRaises(HighLevelError) as ctx_403:
+                c.request("GET", "/forms/")
+        self.assertEqual(ctx_403.exception.status_code, 403)
+        self.assertEqual(ctx_403.exception.error_kind, "missing_scope")
+        self.assertIn("missing_scope", str(ctx_403.exception))
+
+        # 403 Workflows v3 beta classification
+        err_403_wf = json.dumps({"statusCode": 403, "code": "WORKFLOW_API_NOT_ENABLED_FOR_LOCATION", "message": "Not enabled"}).encode("utf-8")
+        http_403_wf = urllib.error.HTTPError("https://services.leadconnectorhq.com/workflows/step-types", 403, "Forbidden", {}, io.BytesIO(err_403_wf))
+        with patch.object(c.opener, "open", side_effect=http_403_wf):
+            with self.assertRaises(HighLevelError) as ctx_wf:
+                c.request("GET", "/workflows/step-types", version=API_VERSION_V3)
+        self.assertEqual(ctx_wf.exception.error_code, "WORKFLOW_API_NOT_ENABLED_FOR_LOCATION")
+        self.assertEqual(ctx_wf.exception.error_kind, "workflow_v3_beta_disabled")
+
+    def test_subaccount_audit_degrades_per_lane_and_rebrand_skips_403_business_profile(self) -> None:
+        fake = self._make_v040_client()
+        # Simulate missing optional scopes on voice AI, conversation AI, and funnel redirects
+        fake.fail_paths[("GET", "/voice-ai/agents")] = HighLevelError("HighLevel HTTP 403 (missing_scope)", status_code=403)
+        fake.fail_paths[("GET", "/conversation-ai/agents/search")] = HighLevelError("HighLevel HTTP 403 (missing_scope)", status_code=403)
+        fake.fail_paths[("GET", "/funnels/lookup/redirect/list")] = HighLevelError("HighLevel HTTP 403 (missing_scope)", status_code=403)
+
+        audit = subaccount_audit(fake)
+        self.assertTrue(audit["ok"])
+        self.assertTrue(audit["degraded"])
+        self.assertIn("voice-ai-agents.readonly", audit["missing_scopes"])
+        self.assertIn("conversation-ai.readonly", audit["missing_scopes"])
+        self.assertIn("funnels/redirect.readonly", audit["missing_scopes"])
+        self.assertFalse(audit["lanes_status"]["voice_ai_agents"]["ok"])
+        self.assertTrue(audit["lanes_status"]["pipelines"]["ok"])
+        self.assertEqual(audit["summary"]["pipelines"], 1)
+        self.assertIsNone(audit["summary"]["voice_ai_agents"])
+        # Verify GET /locations/{id} was called ONLY ONCE (duplicate removed!)
+        loc_gets = [c for c in fake.calls if c[0] == "GET" and c[1] == f"/locations/{fake.location_id}"]
+        self.assertEqual(len(loc_gets), 1)
+
+        # Verify doctor --live --all-lanes reports missing scopes
+        doc = execute(parser().parse_args(["doctor", "--live", "--all-lanes"]), client_factory=lambda: fake)
+        self.assertTrue(doc["all_lanes"])
+        self.assertIn("voice-ai-agents.readonly", doc["missing_scopes"])
+        self.assertIn("conversation-ai.readonly", doc["missing_scopes"])
+        self.assertGreaterEqual(doc["lanes_total"], 18)
+
+        # Verify profiles-matrix degrades per-lane inside a profile row
+        fake.fail_paths[("GET", "/forms/")] = HighLevelError("HighLevel HTTP 403 (missing_scope)", status_code=403)
+        mat = inspect_profiles_matrix(profiles=["client-a"], client_factory=lambda profile=None: fake)
+        self.assertTrue(mat["ok"])
+        row = mat["profiles"][0]
+        self.assertTrue(row["ok"])
+        self.assertTrue(row["degraded"])
+        self.assertEqual(row["pipelines"], 1)
+        self.assertIsNone(row["forms"])
+        self.assertIn("forms.readonly", row["missing_scopes"])
+
+        # Verify list_calendars includes slug
+        cals = execute(parser().parse_args(["calendars"]), client_factory=lambda: fake)
+        self.assertEqual(cals["calendars"][0]["slug"], "oldbrand-booking")
+
+        # Verify subaccount-rebrand gracefully skips PUT /locations/{id} on HTTP 403 and continues CVs, links, calendars
+        fake.fail_paths[("PUT", f"/locations/{fake.location_id}")] = HighLevelError("HighLevel HTTP 403 (missing_scope)", status_code=403)
+        reb_prev = execute(
+            parser().parse_args([
+                "subaccount-rebrand",
+                "--name", "NewBrand Workspace",
+                "--replace-from", "oldbrand",
+                "--replace-to", "newbrand",
+            ]),
+            client_factory=lambda: fake,
+        )
+        reb_app = execute(
+            parser().parse_args([
+                "subaccount-rebrand",
+                "--name", "NewBrand Workspace",
+                "--replace-from", "oldbrand",
+                "--replace-to", "newbrand",
+                "--apply",
+                "--confirm-location", fake.location_id,
+                "--confirm-plan", reb_prev["plan"]["sha256"],
+            ]),
+            client_factory=lambda: fake,
+        )
+        self.assertTrue(reb_app["verified"])
+        self.assertTrue(reb_app["business_profile_skipped"])
+        self.assertIn("locations.write", reb_app["business_profile_skipped_reason"])
+        self.assertEqual(len(reb_app["custom_values_applied"]), 1)
+        self.assertEqual(len(reb_app["trigger_links_applied"]), 1)
+        self.assertEqual(len(reb_app["calendars_applied"]), 1)
+
+        # Verify subaccount-update gives actionable agency-only locations.write hint on 403
+        su_prev = execute(parser().parse_args(["subaccount-update", "--name", "New Name"]), client_factory=lambda: fake)
+        with self.assertRaises(HighLevelError) as ctx_su:
+            execute(
+                parser().parse_args([
+                    "subaccount-update",
+                    "--name", "New Name",
+                    "--apply",
+                    "--confirm-location", fake.location_id,
+                    "--confirm-plan", su_prev["plan"]["sha256"],
+                ]),
+                client_factory=lambda: fake,
+            )
+        self.assertIn("locations.write", str(ctx_su.exception))
+
+    def test_p0_p1_p2_crud_pii_lean_calendar_slots_and_profile_verify(self) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        fake = self._make_v040_client()
+
+        # 1. Profile set --verify, subaccount-profile-test, and env_override visibility
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_file = Path(tmp) / "config.json"
+            pit_file = Path(tmp) / "pit.txt"
+            pit_file.write_text("pit-us-valid-token-999999\n", encoding="utf-8")
+            with patch.dict(os.environ, {"GHL_CONFIG_FILE": str(cfg_file)}, clear=False):
+                set_res = execute(
+                    parser().parse_args([
+                        "subaccount-profile-set",
+                        "--profile-name", "alpha",
+                        "--location-id", fake.location_id,
+                        "--pit", f"@{pit_file}",
+                        "--set-default",
+                        "--verify",
+                    ]),
+                    client_factory=lambda: fake,
+                )
+                self.assertTrue(set_res["verification"]["ok"])
+                self.assertEqual(set_res["config"]["profiles"]["alpha"]["location_name"], "OldBrand Workspace")
+
+                test_res = execute(
+                    parser().parse_args(["subaccount-profile-test", "--profile-name", "alpha", "--all-lanes"]),
+                    client_factory=lambda: fake,
+                )
+                self.assertTrue(test_res["ok"])
+                self.assertTrue(test_res["all_lanes"])
+
+                with patch.dict(os.environ, {"GHL_PIT": "pit-1234567890abcdef"}, clear=False):
+                    cfg_res = execute(parser().parse_args(["subaccount-config"]))
+                    self.assertTrue(cfg_res["env_override"])
+                    self.assertIn("GHL_PIT", cfg_res["env_override_vars"])
+                    self.assertIn("override default_profile", cfg_res["env_override_warning"])
+
+        # 2. Contacts: contact-get (lean vs --full), rich contact-upsert (--contact-id + customFields + tags warning), contacts search/pagination, workflows, notes/tasks delete, contact-delete
+        c_lean = execute(parser().parse_args(["contact-get", "--contact-id", "cnt_12345678"]), client_factory=lambda: fake)
+        self.assertEqual(c_lean["pii_mode"], "lean")
+        self.assertNotIn("email", c_lean["contact"])
+        self.assertNotIn("phone", c_lean["contact"])
+        self.assertEqual(c_lean["contact"]["customFields_count"], 1)
+        self.assertEqual(c_lean["contact"]["customFields_keys"], ["contact.lead_score"])
+
+        c_full = execute(parser().parse_args(["contact-get", "--contact-id", "cnt_12345678", "--full"]), client_factory=lambda: fake)
+        self.assertEqual(c_full["pii_mode"], "full")
+        self.assertEqual(c_full["contact"]["email"], "jane@example.com")
+
+        c_search = execute(
+            parser().parse_args(["contacts", "--page", "2", "--filters-json", '[{"field":"tags","operator":"contains","value":"vip"}]']),
+            client_factory=lambda: fake,
+        )
+        self.assertEqual(c_search["pagination"]["style"], "page")
+        self.assertTrue(any(m == "POST" and p == "/contacts/search" for m, p, _, _ in fake.calls))
+
+        cu_prev = execute(
+            parser().parse_args([
+                "contact-upsert",
+                "--contact-id", "cnt_12345678",
+                "--company-name", "NewCo",
+                "--dnd",
+                "--tags", "vip,new-tag",
+                "--custom-fields-json", '{"contact.lead_score": "99"}',
+            ]),
+            client_factory=lambda: fake,
+        )
+        self.assertEqual(cu_prev["plan"]["action"], "update")
+        self.assertIn("warnings", cu_prev["plan"])
+        self.assertEqual(cu_prev["plan"]["proposed"]["customFields"], [{"key": "contact.lead_score", "field_value": "99"}])
+        cu_app = execute(
+            parser().parse_args([
+                "contact-upsert",
+                "--contact-id", "cnt_12345678",
+                "--company-name", "NewCo",
+                "--dnd",
+                "--tags", "vip,new-tag",
+                "--custom-fields-json", '{"contact.lead_score": "99"}',
+                "--apply",
+                "--confirm-location", fake.location_id,
+                "--confirm-plan", cu_prev["plan"]["sha256"],
+            ]),
+            client_factory=lambda: fake,
+        )
+        self.assertTrue(cu_app["verified"])
+        self.assertTrue(any(m == "PUT" and p == "/contacts/cnt_12345678" for m, p, _, _ in fake.calls))
+
+        for wf_cmd in ("contact-workflow-add", "contact-workflow-remove"):
+            wf_prev = execute(
+                parser().parse_args([wf_cmd, "--contact-id", "cnt_12345678", "--workflow-id", "wf_12345678"]),
+                client_factory=lambda: fake,
+            )
+            wf_app = execute(
+                parser().parse_args([
+                    wf_cmd,
+                    "--contact-id", "cnt_12345678",
+                    "--workflow-id", "wf_12345678",
+                    "--apply",
+                    "--confirm-location", fake.location_id,
+                    "--confirm-plan", wf_prev["plan"]["sha256"],
+                ]),
+                client_factory=lambda: fake,
+            )
+            self.assertTrue(wf_app["verified"])
+
+        # Dynamic task dueDate (+7 days UTC, never hardcoded 2026-12-31)
+        expected_due = (datetime.now(timezone.utc).date() + timedelta(days=7)).isoformat() + "T17:00:00Z"
+        tk_prev = execute(
+            parser().parse_args(["contact-task-upsert", "--contact-id", "cnt_12345678", "--title", "Dynamic due date test"]),
+            client_factory=lambda: fake,
+        )
+        self.assertEqual(tk_prev["plan"]["proposed_request"]["payload"]["dueDate"], expected_due)
+
+        nd_prev = execute(parser().parse_args(["contact-note-delete", "--contact-id", "cnt_12345678", "--note-id", "note_12345678"]), client_factory=lambda: fake)
+        nd_app = execute(parser().parse_args(["contact-note-delete", "--contact-id", "cnt_12345678", "--note-id", "note_12345678", "--apply", "--confirm-location", fake.location_id, "--confirm-plan", nd_prev["plan"]["sha256"]]), client_factory=lambda: fake)
+        self.assertTrue(nd_app["verified"])
+
+        td_prev = execute(parser().parse_args(["contact-task-delete", "--contact-id", "cnt_12345678", "--task-id", "task_12345678"]), client_factory=lambda: fake)
+        td_app = execute(parser().parse_args(["contact-task-delete", "--contact-id", "cnt_12345678", "--task-id", "task_12345678", "--apply", "--confirm-location", fake.location_id, "--confirm-plan", td_prev["plan"]["sha256"]]), client_factory=lambda: fake)
+        self.assertTrue(td_app["verified"])
+
+        cd_prev = execute(parser().parse_args(["contact-delete", "--contact-id", "cnt_12345678"]), client_factory=lambda: fake)
+        cd_app = execute(parser().parse_args(["contact-delete", "--contact-id", "cnt_12345678", "--apply", "--confirm-location", fake.location_id, "--confirm-plan", cd_prev["plan"]["sha256"]]), client_factory=lambda: fake)
+        self.assertTrue(cd_app["verified"])
+
+        # 3. Opportunities: get, create, upsert, update (lost-reason -> /status), delete
+        og = execute(parser().parse_args(["opportunity-get", "--opportunity-id", "opp_12345678"]), client_factory=lambda: fake)
+        self.assertEqual(og["opportunity"]["id"], "opp_12345678")
+
+        oc_prev = execute(parser().parse_args(["opportunity-create", "--pipeline-id", "pip_12345678", "--contact-id", "cnt_12345678", "--title", "Big Deal", "--monetary-value", "5000"]), client_factory=lambda: fake)
+        oc_app = execute(parser().parse_args(["opportunity-create", "--pipeline-id", "pip_12345678", "--contact-id", "cnt_12345678", "--title", "Big Deal", "--monetary-value", "5000", "--apply", "--confirm-location", fake.location_id, "--confirm-plan", oc_prev["plan"]["sha256"]]), client_factory=lambda: fake)
+        self.assertTrue(oc_app["verified"])
+
+        ou_prev = execute(parser().parse_args(["opportunity-upsert", "--pipeline-id", "pip_12345678", "--contact-id", "cnt_12345678", "--title", "Upsert Deal"]), client_factory=lambda: fake)
+        ou_app = execute(parser().parse_args(["opportunity-upsert", "--pipeline-id", "pip_12345678", "--contact-id", "cnt_12345678", "--title", "Upsert Deal", "--apply", "--confirm-location", fake.location_id, "--confirm-plan", ou_prev["plan"]["sha256"]]), client_factory=lambda: fake)
+        self.assertTrue(ou_app["verified"])
+
+        ol_prev = execute(parser().parse_args(["opportunity-update", "--opportunity-id", "opp_12345678", "--status", "lost", "--lost-reason-id", "rsn_12345678"]), client_factory=lambda: fake)
+        self.assertEqual(ol_prev["plan"]["endpoint"], "/opportunities/opp_12345678/status")
+        ol_app = execute(parser().parse_args(["opportunity-update", "--opportunity-id", "opp_12345678", "--status", "lost", "--lost-reason-id", "rsn_12345678", "--apply", "--confirm-location", fake.location_id, "--confirm-plan", ol_prev["plan"]["sha256"]]), client_factory=lambda: fake)
+        self.assertTrue(ol_app["verified"])
+        self.assertTrue(any(m == "PUT" and p == "/opportunities/opp_12345678/status" for m, p, _, _ in fake.calls))
+
+        od_prev = execute(parser().parse_args(["opportunity-delete", "--opportunity-id", "opp_12345678"]), client_factory=lambda: fake)
+        od_app = execute(parser().parse_args(["opportunity-delete", "--opportunity-id", "opp_12345678", "--apply", "--confirm-location", fake.location_id, "--confirm-plan", od_prev["plan"]["sha256"]]), client_factory=lambda: fake)
+        self.assertTrue(od_app["verified"])
+
+        # 4. Calendars & Appointments: ISO date -> epoch ms normalization, get, update, delete (DELETE /calendars/events/{eventId}!)
+        slots_res = execute(
+            parser().parse_args(["calendar-slots", "--calendar-id", "cal_12345678", "--start-date", "2026-12-01", "--end-date", "2026-12-02"]),
+            client_factory=lambda: fake,
+        )
+        self.assertTrue(slots_res["start_date_ms"].isdigit())
+        self.assertTrue(slots_res["end_date_ms"].isdigit())
+        self.assertGreater(int(slots_res["end_date_ms"]), int(slots_res["start_date_ms"]))
+
+        ag = execute(parser().parse_args(["appointment-get", "--event-id", "evt_12345678"]), client_factory=lambda: fake)
+        self.assertEqual(ag["appointment"]["id"], "evt_12345678")
+
+        au_prev = execute(parser().parse_args(["appointment-update", "--event-id", "evt_12345678", "--status", "showed", "--notes", "Attended", "--to-notify"]), client_factory=lambda: fake)
+        au_app = execute(parser().parse_args(["appointment-update", "--event-id", "evt_12345678", "--status", "showed", "--notes", "Attended", "--to-notify", "--apply", "--confirm-location", fake.location_id, "--confirm-plan", au_prev["plan"]["sha256"]]), client_factory=lambda: fake)
+        self.assertTrue(au_app["verified"])
+
+        ad_prev = execute(parser().parse_args(["appointment-delete", "--event-id", "evt_12345678"]), client_factory=lambda: fake)
+        self.assertEqual(ad_prev["plan"]["proposed_request"]["path"], "/calendars/events/evt_12345678")
+        ad_app = execute(parser().parse_args(["appointment-delete", "--event-id", "evt_12345678", "--apply", "--confirm-location", fake.location_id, "--confirm-plan", ad_prev["plan"]["sha256"]]), client_factory=lambda: fake)
+        self.assertTrue(ad_app["verified"])
+        self.assertTrue(any(m == "DELETE" and p == "/calendars/events/evt_12345678" for m, p, _, _ in fake.calls))
+
+        # 5. Form & Survey Submissions (strict PII-lean default vs --full)
+        fs_lean = execute(parser().parse_args(["form-submissions", "--form-id", "frm_12345678"]), client_factory=lambda: fake)
+        self.assertEqual(fs_lean["pii_mode"], "lean")
+        sub0 = fs_lean["submissions"][0]
+        self.assertNotIn("name", sub0)
+        self.assertNotIn("email", sub0)
+        self.assertEqual(sub0["others"]["full_name"], "[REDACTED_PII]")
+        self.assertEqual(sub0["others"]["phone"], "[REDACTED_PII]")
+        self.assertEqual(sub0["others"]["ip"], "[REDACTED_PII]")
+        self.assertEqual(sub0["others"]["service_type"], "Roofing")
+
+        fs_full = execute(parser().parse_args(["form-submissions", "--form-id", "frm_12345678", "--full"]), client_factory=lambda: fake)
+        self.assertEqual(fs_full["pii_mode"], "full")
+        self.assertEqual(fs_full["submissions"][0]["email"], "jane@example.com")
+
+        ss_lean = execute(parser().parse_args(["survey-submissions", "--survey-id", "srv_12345678"]), client_factory=lambda: fake)
+        self.assertNotIn("email", ss_lean["submissions"][0])
+        self.assertEqual(ss_lean["submissions"][0]["others"]["first_name"], "[REDACTED_PII]")
+        self.assertEqual(ss_lean["submissions"][0]["others"]["nps_score"], 10)
+
+        # 6. Conversations: update, message-get, email-get (lean vs --full)
+        cv_up_prev = execute(parser().parse_args(["conversation-update", "--conversation-id", "conv_12345678", "--unread-count", "0", "--starred"]), client_factory=lambda: fake)
+        cv_up_app = execute(parser().parse_args(["conversation-update", "--conversation-id", "conv_12345678", "--unread-count", "0", "--starred", "--apply", "--confirm-location", fake.location_id, "--confirm-plan", cv_up_prev["plan"]["sha256"]]), client_factory=lambda: fake)
+        self.assertTrue(cv_up_app["verified"])
+        self.assertEqual(cv_up_app["readback"]["unreadCount"], 0)
+        self.assertTrue(cv_up_app["readback"]["starred"])
+
+        mg_lean = execute(parser().parse_args(["conversation-message-get", "--message-id", "msg_12345678"]), client_factory=lambda: fake)
+        self.assertNotIn("body", mg_lean["message"])
+        self.assertTrue(mg_lean["message"]["hasBody"])
+        mg_full = execute(parser().parse_args(["conversation-message-get", "--message-id", "msg_12345678", "--full"]), client_factory=lambda: fake)
+        self.assertEqual(mg_full["message"]["body"], "Private SMS text")
+
+        eg_lean = execute(parser().parse_args(["conversation-email-get", "--email-id", "eml_12345678"]), client_factory=lambda: fake)
+        self.assertNotIn("html", eg_lean["email"])
+        eg_full = execute(parser().parse_args(["conversation-email-get", "--email-id", "eml_12345678", "--full"]), client_factory=lambda: fake)
+        self.assertEqual(eg_full["email"]["subject"], "Private Subject")
+
+        # 7. P1 Custom Objects v2, Associations & Custom Fields --model
+        cf_opp = execute(parser().parse_args(["custom-fields", "--model", "opportunity"]), client_factory=lambda: fake)
+        self.assertEqual(cf_opp["custom_fields"][0]["model"], "opportunity")
+
+        oget = execute(parser().parse_args(["object-record-get", "--object-key", "custom_objects.vehicles", "--record-id", "rec_12345678"]), client_factory=lambda: fake)
+        self.assertEqual(oget["record"]["properties"]["make"], "Ford")
+
+        oup_prev = execute(parser().parse_args(["object-record-upsert", "--object-key", "custom_objects.vehicles", "--record-id", "rec_12345678", "--properties-json", '{"year": 2027}']), client_factory=lambda: fake)
+        self.assertEqual(oup_prev["plan"]["proposed_request"]["query"], {"locationId": fake.location_id})
+        oup_app = execute(parser().parse_args(["object-record-upsert", "--object-key", "custom_objects.vehicles", "--record-id", "rec_12345678", "--properties-json", '{"year": 2027}', "--apply", "--confirm-location", fake.location_id, "--confirm-plan", oup_prev["plan"]["sha256"]]), client_factory=lambda: fake)
+        self.assertTrue(oup_app["verified"])
+        self.assertEqual(oup_app["readback"]["properties"]["year"], 2027)
+
+        odel_prev = execute(parser().parse_args(["object-record-delete", "--object-key", "custom_objects.vehicles", "--record-id", "rec_12345678"]), client_factory=lambda: fake)
+        odel_app = execute(parser().parse_args(["object-record-delete", "--object-key", "custom_objects.vehicles", "--record-id", "rec_12345678", "--apply", "--confirm-location", fake.location_id, "--confirm-plan", odel_prev["plan"]["sha256"]]), client_factory=lambda: fake)
+        self.assertTrue(odel_app["verified"])
+
+        orels = execute(parser().parse_args(["object-relations", "--record-id", "cnt_12345678"]), client_factory=lambda: fake)
+        self.assertEqual(orels["count"], 1)
+
+        orcr_prev = execute(parser().parse_args(["object-relation-create", "--association-id", "asc_12345678", "--first-record-id", "cnt_12345678", "--second-record-id", "rec_12345678"]), client_factory=lambda: fake)
+        orcr_app = execute(parser().parse_args(["object-relation-create", "--association-id", "asc_12345678", "--first-record-id", "cnt_12345678", "--second-record-id", "rec_12345678", "--apply", "--confirm-location", fake.location_id, "--confirm-plan", orcr_prev["plan"]["sha256"]]), client_factory=lambda: fake)
+        self.assertTrue(orcr_app["verified"])
+
+        ordel_prev = execute(parser().parse_args(["object-relation-delete", "--relation-id", "rel_12345678"]), client_factory=lambda: fake)
+        ordel_app = execute(parser().parse_args(["object-relation-delete", "--relation-id", "rel_12345678", "--apply", "--confirm-location", fake.location_id, "--confirm-plan", ordel_prev["plan"]["sha256"]]), client_factory=lambda: fake)
+        self.assertTrue(ordel_app["verified"])
+
+        # 8. P2 Social Planner, Products, and Invoices writes
+        sp_prev = execute(parser().parse_args(["social-post-create", "--account-ids", "acc_12345678", "--user-id", "usr_12345678", "--summary", "Hello world", "--status", "draft"]), client_factory=lambda: fake)
+        sp_app = execute(parser().parse_args(["social-post-create", "--account-ids", "acc_12345678", "--user-id", "usr_12345678", "--summary", "Hello world", "--status", "draft", "--apply", "--confirm-location", fake.location_id, "--confirm-plan", sp_prev["plan"]["sha256"]]), client_factory=lambda: fake)
+        self.assertTrue(sp_app["verified"])
+
+        spd_prev = execute(parser().parse_args(["social-post-delete", "--post-id", "post_created_99"]), client_factory=lambda: fake)
+        spd_app = execute(parser().parse_args(["social-post-delete", "--post-id", "post_created_99", "--apply", "--confirm-location", fake.location_id, "--confirm-plan", spd_prev["plan"]["sha256"]]), client_factory=lambda: fake)
+        self.assertTrue(spd_app["verified"])
+
+        pr_prev = execute(parser().parse_args(["product-upsert", "--name", "Service Plan", "--product-type", "SERVICE"]), client_factory=lambda: fake)
+        pr_app = execute(parser().parse_args(["product-upsert", "--name", "Service Plan", "--product-type", "SERVICE", "--apply", "--confirm-location", fake.location_id, "--confirm-plan", pr_prev["plan"]["sha256"]]), client_factory=lambda: fake)
+        self.assertTrue(pr_app["verified"])
+
+        prd_prev = execute(parser().parse_args(["product-delete", "--product-id", "prod_12345678"]), client_factory=lambda: fake)
+        prd_app = execute(parser().parse_args(["product-delete", "--product-id", "prod_12345678", "--apply", "--confirm-location", fake.location_id, "--confirm-plan", prd_prev["plan"]["sha256"]]), client_factory=lambda: fake)
+        self.assertTrue(prd_app["verified"])
+
+        ic_prev = execute(parser().parse_args(["invoice-create", "--invoice-json", '{"name":"Test Invoice","currency":"USD"}']), client_factory=lambda: fake)
+        ic_app = execute(parser().parse_args(["invoice-create", "--invoice-json", '{"name":"Test Invoice","currency":"USD"}', "--apply", "--confirm-location", fake.location_id, "--confirm-plan", ic_prev["plan"]["sha256"]]), client_factory=lambda: fake)
+        self.assertTrue(ic_app["verified"])
+
+        is_prev = execute(parser().parse_args(["invoice-send", "--invoice-id", "inv_12345678"]), client_factory=lambda: fake)
+        is_app = execute(parser().parse_args(["invoice-send", "--invoice-id", "inv_12345678", "--apply", "--confirm-location", fake.location_id, "--confirm-plan", is_prev["plan"]["sha256"]]), client_factory=lambda: fake)
+        self.assertTrue(is_app["verified"])
+        self.assertEqual(is_app["readback"]["status"], "sent")
+
+        iv_prev = execute(parser().parse_args(["invoice-void", "--invoice-id", "inv_12345678"]), client_factory=lambda: fake)
+        iv_app = execute(parser().parse_args(["invoice-void", "--invoice-id", "inv_12345678", "--apply", "--confirm-location", fake.location_id, "--confirm-plan", iv_prev["plan"]["sha256"]]), client_factory=lambda: fake)
+        self.assertTrue(iv_app["verified"])
+        self.assertEqual(iv_app["readback"]["status"], "void")
+
+    def test_routes_json_cli_command_parity_and_knowledge_pack_integrity(self) -> None:
+        import hashlib
+        from legends_gohighlevel.cli import resolve_resources
+
+        res = resolve_resources()
+        routes_data = json.loads(Path(res["routes"]).read_text(encoding="utf-8"))
+        routes_cmds: set[str] = set()
+        for entry in routes_data["routes"]:
+            self.assertIn("required_scopes", entry)
+            self.assertIn("pagination_style", entry)
+            routes_cmds.update(entry["commands"])
+
+        # Collect all CLI subcommands from argparse
+        cli_parser = parser()
+        cli_cmds: set[str] = set()
+        for action in cli_parser._actions:
+            if getattr(action, "choices", None) and isinstance(action.choices, dict):
+                cli_cmds.update(action.choices.keys())
+
+        offline_or_local_cmds = {
+            "doctor",
+            "resources",
+            "subaccount-config",
+            "subaccount-profile-set",
+            "subaccount-profile-use",
+            "subaccount-profile-delete",
+            "agency-config",
+            "rebilling-audit",
+            "scope-audit",
+            "smtp-audit",
+            "dashboard-audit",
+            "a2p-preflight",
+            "a2p-campaign-pack",
+            "x-bridge-status",
+        }
+        # Every command listed in routes.json MUST exist in cli.py
+        self.assertEqual(routes_cmds - cli_cmds, set(), f"routes.json lists unknown CLI commands: {routes_cmds - cli_cmds}")
+        # Every API-backed CLI command MUST be cataloged in routes.json
+        missing_from_routes = (cli_cmds - offline_or_local_cmds) - routes_cmds
+        self.assertEqual(missing_from_routes, set(), f"CLI commands missing from routes.json: {missing_from_routes}")
+
+        # Verify knowledge pack SHA-256 checksums and exact mirror with wiki/
+        pack_path = Path(res["pack_manifest"])
+        pack = json.loads(pack_path.read_text(encoding="utf-8"))
+        self.assertEqual(pack["version"], res["version"])
+        for f_entry in pack["files"]:
+            v_file = pack_path.parent / "vault" / f_entry["path"]
+            self.assertTrue(v_file.is_file())
+            self.assertEqual(hashlib.sha256(v_file.read_bytes()).hexdigest(), f_entry["sha256"])
+        for mirrored in ("authentication.md", "crm-operations.md", "troubleshooting.md"):
+            wiki_bytes = (Path(res["root"]) / "wiki" / mirrored).read_bytes()
+            vault_bytes = (pack_path.parent / "vault" / mirrored).read_bytes()
+            self.assertEqual(wiki_bytes, vault_bytes, f"vault/{mirrored} drifted from wiki/{mirrored}")
 
 
 if __name__ == "__main__":

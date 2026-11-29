@@ -82,26 +82,52 @@ from .api import (
     delete_subaccount_profile,
     load_agency_config,
     load_subaccount_config,
+    record_subaccount_profile_verification,
     save_subaccount_profile,
     set_default_subaccount_profile,
     valid_id,
 )
 from .crm import (
     apply_appointment_create_plan,
+    apply_appointment_delete_plan,
+    apply_appointment_update_plan,
     apply_calendar_update_plan,
+    apply_contact_delete_plan,
+    apply_contact_note_delete_plan,
     apply_contact_note_plan,
     apply_contact_tag_plan,
+    apply_contact_task_delete_plan,
     apply_contact_task_plan,
     apply_contact_upsert_plan,
+    apply_contact_workflow_plan,
     apply_conversation_send_plan,
+    apply_conversation_update_plan,
     apply_custom_field_plan,
     apply_custom_value_plan,
+    apply_invoice_create_plan,
+    apply_invoice_send_plan,
+    apply_invoice_void_plan,
+    apply_object_record_delete_plan,
+    apply_object_record_upsert_plan,
+    apply_object_relation_create_plan,
+    apply_object_relation_delete_plan,
+    apply_opportunity_create_plan,
+    apply_opportunity_delete_plan,
     apply_opportunity_update_plan,
+    apply_opportunity_upsert_plan,
+    apply_product_delete_plan,
+    apply_product_upsert_plan,
     apply_subaccount_rebrand_plan,
     apply_subaccount_update_plan,
     apply_tag_plan,
     apply_trigger_link_plan,
     apply_workflow_status_plan,
+    get_appointment,
+    get_contact,
+    get_conversation_email,
+    get_conversation_message,
+    get_object_record,
+    get_opportunity,
     inspect_profiles_matrix,
     inspect_workflow_definition,
     list_associations,
@@ -116,14 +142,17 @@ from .crm import (
     list_custom_fields,
     list_custom_values,
     list_email_templates,
+    list_form_submissions,
     list_forms,
     list_funnels,
     list_invoices,
     list_media_files,
+    list_object_relations,
     list_objects,
     list_pipelines,
     list_products,
     list_subaccount_users,
+    list_survey_submissions,
     list_surveys,
     list_tags,
     list_transactions,
@@ -135,15 +164,34 @@ from .crm import (
     list_workflows,
     location_snapshot,
     make_appointment_create_plan,
+    make_appointment_delete_plan,
+    make_appointment_update_plan,
     make_calendar_update_plan,
+    make_contact_delete_plan,
+    make_contact_note_delete_plan,
     make_contact_note_plan,
     make_contact_tag_plan,
+    make_contact_task_delete_plan,
     make_contact_task_plan,
     make_contact_upsert_plan,
+    make_contact_workflow_plan,
     make_conversation_send_plan,
+    make_conversation_update_plan,
     make_custom_field_plan,
     make_custom_value_plan,
+    make_invoice_create_plan,
+    make_invoice_send_plan,
+    make_invoice_void_plan,
+    make_object_record_delete_plan,
+    make_object_record_upsert_plan,
+    make_object_relation_create_plan,
+    make_object_relation_delete_plan,
+    make_opportunity_create_plan,
+    make_opportunity_delete_plan,
     make_opportunity_update_plan,
+    make_opportunity_upsert_plan,
+    make_product_delete_plan,
+    make_product_upsert_plan,
     make_subaccount_rebrand_plan,
     make_subaccount_update_plan,
     make_tag_plan,
@@ -170,8 +218,12 @@ from .social import (
     DEFAULT_CUTOFF_ISO,
     GhlXBridge,
     XOfficialClient,
+    apply_social_post_create_plan,
+    apply_social_post_delete_plan,
     list_social_accounts,
     list_social_posts,
+    make_social_post_create_plan,
+    make_social_post_delete_plan,
 )
 
 
@@ -217,6 +269,7 @@ def parser() -> argparse.ArgumentParser:
 
     doctor = sub.add_parser("doctor", help="Offline runtime check; --live probes sub-account API v2 lanes.")
     doctor.add_argument("--live", action="store_true")
+    doctor.add_argument("--all-lanes", action="store_true", help="Probe extended read lanes and report missing PIT scopes.")
 
     sub.add_parser("resources", help="Show local recipe, wiki, and knowledge-pack paths.")
     sub.add_parser("subaccount-config", help="Show resolved sub-account credentials (masked) and named profiles.")
@@ -224,7 +277,10 @@ def parser() -> argparse.ArgumentParser:
     sub.add_parser("agency-config", help="Show resolved agency configuration and worker SSH settings.")
     sub.add_parser("location", help="Get sub-account metadata for GHL_LOCATION_ID.")
     sub.add_parser("custom-values", help="List sub-account custom values.")
-    sub.add_parser("custom-fields", help="List sub-account custom fields.")
+
+    cf_list = sub.add_parser("custom-fields", help="List sub-account custom fields.")
+    cf_list.add_argument("--model", choices=["contact", "opportunity", "all"], help="Optional custom-field model filter.")
+
     sub.add_parser("pipelines", help="List sub-account pipelines and stages.")
     sub.add_parser("calendars", help="List sub-account calendars.")
 
@@ -285,16 +341,102 @@ def parser() -> argparse.ArgumentParser:
     contacts = sub.add_parser("contacts", help="List or search contacts (PII-lean by default; --full includes contact fields).")
     contacts.add_argument("--query")
     contacts.add_argument("--limit", type=int, default=20)
+    contacts.add_argument("--start-after", help="Legacy cursor epoch ms for GET /contacts/.")
+    contacts.add_argument("--start-after-id", help="Legacy cursor ID for GET /contacts/.")
+    contacts.add_argument("--page", type=int, help="1-based page number (routes to POST /contacts/search).")
+    contacts.add_argument("--filters-json", help="JSON array (or file path) of search filters for POST /contacts/search.")
     contacts.add_argument("--full", action="store_true")
+
+    c_get = sub.add_parser("contact-get", help="Get a single contact by ID (PII-lean by default; --full reveals customer details).")
+    c_get.add_argument("--contact-id", required=True)
+    c_get.add_argument("--full", action="store_true")
+
+    c_del = sub.add_parser("contact-delete", help="Preview or apply deleting a sub-account contact with readback verification.")
+    c_del.add_argument("--contact-id", required=True)
+    c_del.add_argument("--apply", action="store_true")
+    c_del.add_argument("--confirm-location")
+    c_del.add_argument("--confirm-plan", help="SHA-256 from the reviewed preview.")
+
+    c_wf_add = sub.add_parser("contact-workflow-add", help="Preview or apply enrolling a contact in a workflow (works on all sub-accounts).")
+    c_wf_add.add_argument("--contact-id", required=True)
+    c_wf_add.add_argument("--workflow-id", required=True)
+    c_wf_add.add_argument("--event-start-time", help="Optional ISO-8601 event start time.")
+    c_wf_add.add_argument("--apply", action="store_true")
+    c_wf_add.add_argument("--confirm-location")
+    c_wf_add.add_argument("--confirm-plan", help="SHA-256 from the reviewed preview.")
+
+    c_wf_rem = sub.add_parser("contact-workflow-remove", help="Preview or apply removing a contact from a workflow.")
+    c_wf_rem.add_argument("--contact-id", required=True)
+    c_wf_rem.add_argument("--workflow-id", required=True)
+    c_wf_rem.add_argument("--apply", action="store_true")
+    c_wf_rem.add_argument("--confirm-location")
+    c_wf_rem.add_argument("--confirm-plan", help="SHA-256 from the reviewed preview.")
+
+    c_ndel = sub.add_parser("contact-note-delete", help="Preview or apply deleting a note on a contact.")
+    c_ndel.add_argument("--contact-id", required=True)
+    c_ndel.add_argument("--note-id", required=True)
+    c_ndel.add_argument("--apply", action="store_true")
+    c_ndel.add_argument("--confirm-location")
+    c_ndel.add_argument("--confirm-plan", help="SHA-256 from the reviewed preview.")
+
+    c_tdel = sub.add_parser("contact-task-delete", help="Preview or apply deleting a task on a contact.")
+    c_tdel.add_argument("--contact-id", required=True)
+    c_tdel.add_argument("--task-id", required=True)
+    c_tdel.add_argument("--apply", action="store_true")
+    c_tdel.add_argument("--confirm-location")
+    c_tdel.add_argument("--confirm-plan", help="SHA-256 from the reviewed preview.")
 
     opps = sub.add_parser("opportunities", help="Search sub-account opportunities.")
     opps.add_argument("--pipeline-id")
     opps.add_argument("--stage-id")
     opps.add_argument("--status", choices=["open", "won", "lost", "abandoned", "all"])
+    opps.add_argument("--contact-id")
+    opps.add_argument("--assigned-to")
+    opps.add_argument("--query")
+    opps.add_argument("--page", type=int)
+    opps.add_argument("--start-after")
+    opps.add_argument("--start-after-id")
     opps.add_argument("--limit", type=int, default=20)
+
+    opp_get = sub.add_parser("opportunity-get", help="Get a single opportunity by ID.")
+    opp_get.add_argument("--opportunity-id", required=True)
+
+    opp_cr = sub.add_parser("opportunity-create", help="Preview or apply creating a new pipeline opportunity with readback.")
+    opp_cr.add_argument("--pipeline-id", required=True)
+    opp_cr.add_argument("--contact-id", required=True)
+    opp_cr.add_argument("--title", required=True)
+    opp_cr.add_argument("--stage-id")
+    opp_cr.add_argument("--status", default="open", choices=["open", "won", "lost", "abandoned"])
+    opp_cr.add_argument("--monetary-value", type=float)
+    opp_cr.add_argument("--assigned-to")
+    opp_cr.add_argument("--custom-fields-json", help="JSON object or array of customFields.")
+    opp_cr.add_argument("--apply", action="store_true")
+    opp_cr.add_argument("--confirm-location")
+    opp_cr.add_argument("--confirm-plan", help="SHA-256 from the reviewed preview.")
+
+    opp_ups = sub.add_parser("opportunity-upsert", help="Preview or apply upserting a pipeline opportunity via POST /opportunities/upsert.")
+    opp_ups.add_argument("--pipeline-id", required=True)
+    opp_ups.add_argument("--contact-id", required=True)
+    opp_ups.add_argument("--title", required=True)
+    opp_ups.add_argument("--stage-id")
+    opp_ups.add_argument("--status", default="open", choices=["open", "won", "lost", "abandoned"])
+    opp_ups.add_argument("--monetary-value", type=float)
+    opp_ups.add_argument("--assigned-to")
+    opp_ups.add_argument("--apply", action="store_true")
+    opp_ups.add_argument("--confirm-location")
+    opp_ups.add_argument("--confirm-plan", help="SHA-256 from the reviewed preview.")
+
+    opp_del = sub.add_parser("opportunity-delete", help="Preview or apply deleting an opportunity with readback verification.")
+    opp_del.add_argument("--opportunity-id", required=True)
+    opp_del.add_argument("--apply", action="store_true")
+    opp_del.add_argument("--confirm-location")
+    opp_del.add_argument("--confirm-plan", help="SHA-256 from the reviewed preview.")
 
     convs = sub.add_parser("conversations", help="Triage recent conversations (PII-lean metadata).")
     convs.add_argument("--limit", type=int, default=20)
+    convs.add_argument("--start-after-date", help="Cursor timestamp (epoch ms, YYYY-MM-DD, or ISO-8601).")
+    convs.add_argument("--status", choices=["all", "read", "unread", "starred", "recents"])
+    convs.add_argument("--query")
 
     for cmd in ("custom-value-upsert", "custom-value-delete"):
         op = sub.add_parser(cmd, help="Preview a custom-value change; explicit confirmation required to apply.")
@@ -317,13 +459,27 @@ def parser() -> argparse.ArgumentParser:
         tp.add_argument("--confirm-location")
         tp.add_argument("--confirm-plan", help="SHA-256 from the reviewed preview.")
 
-    c_up = sub.add_parser("contact-upsert", help="Preview or apply a sub-account contact upsert with API readback.")
+    c_up = sub.add_parser("contact-upsert", help="Preview or apply a sub-account contact upsert or direct ID update with API readback.")
+    c_up.add_argument("--contact-id", help="Optional existing contact ID (routes to PUT /contacts/{id}).")
     c_up.add_argument("--email")
     c_up.add_argument("--phone")
     c_up.add_argument("--first-name")
     c_up.add_argument("--last-name")
     c_up.add_argument("--name")
-    c_up.add_argument("--tags", help="Comma-separated list of tags.")
+    c_up.add_argument("--company-name")
+    c_up.add_argument("--address1")
+    c_up.add_argument("--city")
+    c_up.add_argument("--state")
+    c_up.add_argument("--postal-code")
+    c_up.add_argument("--country")
+    c_up.add_argument("--website")
+    c_up.add_argument("--timezone")
+    c_up.add_argument("--source")
+    c_up.add_argument("--dnd", action="store_true", help="Enable DND on the contact.")
+    c_up.add_argument("--no-dnd", action="store_true", help="Disable DND on the contact.")
+    c_up.add_argument("--assigned-to")
+    c_up.add_argument("--custom-fields-json", help="JSON object or array of customFields.")
+    c_up.add_argument("--tags", help="Comma-separated list of tags (replaces existing tags on upsert; use contact-tag to merge).")
     c_up.add_argument("--apply", action="store_true")
     c_up.add_argument("--confirm-location")
     c_up.add_argument("--confirm-plan", help="SHA-256 from the reviewed preview.")
@@ -343,11 +499,14 @@ def parser() -> argparse.ArgumentParser:
     c_note.add_argument("--confirm-location")
     c_note.add_argument("--confirm-plan", help="SHA-256 from the reviewed preview.")
 
-    o_up = sub.add_parser("opportunity-update", help="Preview or apply updating an opportunity stage, status, value, or title.")
+    o_up = sub.add_parser("opportunity-update", help="Preview or apply updating an opportunity stage, status, lost reason, value, assignee, custom fields, or title.")
     o_up.add_argument("--opportunity-id", required=True)
     o_up.add_argument("--stage-id")
     o_up.add_argument("--status", choices=["open", "won", "lost", "abandoned"])
+    o_up.add_argument("--lost-reason-id")
     o_up.add_argument("--monetary-value", type=float)
+    o_up.add_argument("--assigned-to")
+    o_up.add_argument("--custom-fields-json", help="JSON object or array of customFields.")
     o_up.add_argument("--title")
     o_up.add_argument("--apply", action="store_true")
     o_up.add_argument("--confirm-location")
@@ -594,6 +753,11 @@ def parser() -> argparse.ArgumentParser:
     prof_set.add_argument("--pit-stdin", action="store_true", help="Read the sub-account Private Integration Token from standard input.")
     prof_set.add_argument("--name", help="Human-readable workspace label.")
     prof_set.add_argument("--set-default", action="store_true", help="Make this profile the default sub-account profile.")
+    prof_set.add_argument("--verify", action="store_true", help="Run a live read-only probe immediately after saving and persist verification metadata.")
+
+    prof_test = sub.add_parser("subaccount-profile-test", help="Run a live read-only probe against a configured sub-account profile and report missing PIT scopes.")
+    prof_test.add_argument("--profile-name", help="Optional profile key to test (defaults to --profile / default profile).")
+    prof_test.add_argument("--all-lanes", action="store_true", help="Probe extended read lanes in addition to core lanes.")
 
     prof_use = sub.add_parser("subaccount-profile-use", help="Switch the default sub-account profile in ~/.config/legends-gohighlevel/config.json.")
     prof_use.add_argument("--profile-name", required=True)
@@ -677,6 +841,24 @@ def parser() -> argparse.ArgumentParser:
     conv_msgs = sub.add_parser("conversation-messages", help="List messages inside a sub-account conversation thread.")
     conv_msgs.add_argument("--conversation-id", required=True)
     conv_msgs.add_argument("--limit", type=int, default=20)
+    conv_msgs.add_argument("--last-message-id", help="Cursor message ID for loading older messages.")
+
+    conv_up = sub.add_parser("conversation-update", help="Preview or apply updating a conversation's unread count or starred status.")
+    conv_up.add_argument("--conversation-id", required=True)
+    conv_up.add_argument("--unread-count", type=int)
+    conv_up.add_argument("--starred", action="store_true")
+    conv_up.add_argument("--unstarred", action="store_true")
+    conv_up.add_argument("--apply", action="store_true")
+    conv_up.add_argument("--confirm-location")
+    conv_up.add_argument("--confirm-plan", help="SHA-256 from the reviewed preview.")
+
+    conv_mget = sub.add_parser("conversation-message-get", help="Get a single conversation message by ID (PII-lean by default; --full reveals body).")
+    conv_mget.add_argument("--message-id", required=True)
+    conv_mget.add_argument("--full", action="store_true")
+
+    conv_eget = sub.add_parser("conversation-email-get", help="Get a single email message by ID (PII-lean by default; --full reveals body and HTML).")
+    conv_eget.add_argument("--email-id", required=True)
+    conv_eget.add_argument("--full", action="store_true")
 
     conv_send = sub.add_parser("conversation-send", help="Preview or apply sending an outbound message (SMS, Email, WhatsApp, Live_Chat) to a contact.")
     conv_send.add_argument("--contact-id", required=True)
@@ -862,6 +1044,88 @@ def parser() -> argparse.ArgumentParser:
     appt_cr.add_argument("--confirm-location")
     appt_cr.add_argument("--confirm-plan", help="SHA-256 from the reviewed preview.")
 
+    appt_get = sub.add_parser("appointment-get", help="Get a single calendar appointment by event ID.")
+    appt_get.add_argument("--event-id", required=True)
+
+    appt_up = sub.add_parser("appointment-update", help="Preview or apply updating an existing calendar appointment.")
+    appt_up.add_argument("--event-id", required=True)
+    appt_up.add_argument("--calendar-id")
+    appt_up.add_argument("--start-time")
+    appt_up.add_argument("--end-time")
+    appt_up.add_argument("--title")
+    appt_up.add_argument("--status", choices=["new", "confirmed", "cancelled", "showed", "noshow", "invalid", "completed", "active"])
+    appt_up.add_argument("--assigned-user-id")
+    appt_up.add_argument("--address")
+    appt_up.add_argument("--notes")
+    appt_up.add_argument("--ignore-free-slot-validation", action="store_true")
+    appt_up.add_argument("--to-notify", action="store_true")
+    appt_up.add_argument("--no-notify", action="store_true")
+    appt_up.add_argument("--apply", action="store_true")
+    appt_up.add_argument("--confirm-location")
+    appt_up.add_argument("--confirm-plan", help="SHA-256 from the reviewed preview.")
+
+    appt_del = sub.add_parser("appointment-delete", help="Preview or apply deleting a calendar appointment (DELETE /calendars/events/{eventId}).")
+    appt_del.add_argument("--event-id", required=True)
+    appt_del.add_argument("--apply", action="store_true")
+    appt_del.add_argument("--confirm-location")
+    appt_del.add_argument("--confirm-plan", help="SHA-256 from the reviewed preview.")
+
+    form_subs = sub.add_parser("form-submissions", help="List form submissions (PII-lean by default; --full reveals customer details).")
+    form_subs.add_argument("--form-id")
+    form_subs.add_argument("--query")
+    form_subs.add_argument("--start-at", help="Start date YYYY-MM-DD.")
+    form_subs.add_argument("--end-at", help="End date YYYY-MM-DD.")
+    form_subs.add_argument("--page", type=int, default=1)
+    form_subs.add_argument("--limit", type=int, default=20)
+    form_subs.add_argument("--full", action="store_true")
+
+    surv_subs = sub.add_parser("survey-submissions", help="List survey submissions (PII-lean by default; --full reveals customer details).")
+    surv_subs.add_argument("--survey-id")
+    surv_subs.add_argument("--query")
+    surv_subs.add_argument("--start-at", help="Start date YYYY-MM-DD.")
+    surv_subs.add_argument("--end-at", help="End date YYYY-MM-DD.")
+    surv_subs.add_argument("--page", type=int, default=1)
+    surv_subs.add_argument("--limit", type=int, default=20)
+    surv_subs.add_argument("--full", action="store_true")
+
+    obj_get = sub.add_parser("object-record-get", help="Get a single Custom Object v2 record by object key and record ID.")
+    obj_get.add_argument("--object-key", required=True)
+    obj_get.add_argument("--record-id", required=True)
+
+    obj_up = sub.add_parser("object-record-upsert", help="Preview or apply creating or updating a Custom Object v2 record.")
+    obj_up.add_argument("--object-key", required=True)
+    obj_up.add_argument("--record-id", help="Optional existing record ID to update (omit to create).")
+    obj_up.add_argument("--properties-json", required=True, help="JSON object (or file path) of record properties.")
+    obj_up.add_argument("--apply", action="store_true")
+    obj_up.add_argument("--confirm-location")
+    obj_up.add_argument("--confirm-plan", help="SHA-256 from the reviewed preview.")
+
+    obj_del = sub.add_parser("object-record-delete", help="Preview or apply deleting a Custom Object v2 record.")
+    obj_del.add_argument("--object-key", required=True)
+    obj_del.add_argument("--record-id", required=True)
+    obj_del.add_argument("--apply", action="store_true")
+    obj_del.add_argument("--confirm-location")
+    obj_del.add_argument("--confirm-plan", help="SHA-256 from the reviewed preview.")
+
+    obj_rels = sub.add_parser("object-relations", help="List association relations for a CRM or Custom Object record.")
+    obj_rels.add_argument("--record-id", required=True)
+    obj_rels.add_argument("--skip", type=int, default=0)
+    obj_rels.add_argument("--limit", type=int, default=20)
+
+    obj_rcr = sub.add_parser("object-relation-create", help="Preview or apply creating an association relation between two records.")
+    obj_rcr.add_argument("--association-id", required=True)
+    obj_rcr.add_argument("--first-record-id", required=True)
+    obj_rcr.add_argument("--second-record-id", required=True)
+    obj_rcr.add_argument("--apply", action="store_true")
+    obj_rcr.add_argument("--confirm-location")
+    obj_rcr.add_argument("--confirm-plan", help="SHA-256 from the reviewed preview.")
+
+    obj_rdel = sub.add_parser("object-relation-delete", help="Preview or apply deleting an association relation by ID.")
+    obj_rdel.add_argument("--relation-id", required=True)
+    obj_rdel.add_argument("--apply", action="store_true")
+    obj_rdel.add_argument("--confirm-location")
+    obj_rdel.add_argument("--confirm-plan", help="SHA-256 from the reviewed preview.")
+
     medias_cmd = sub.add_parser("medias", help="List files in the sub-account Media Library via Official API v2.")
     medias_cmd.add_argument("--limit", type=int, default=50)
     medias_cmd.add_argument("--query", help="Optional filename search query.")
@@ -869,9 +1133,45 @@ def parser() -> argparse.ArgumentParser:
     prods_cmd = sub.add_parser("products", help="List products in the sub-account via Official API v2.")
     prods_cmd.add_argument("--limit", type=int, default=50)
 
+    prod_up = sub.add_parser("product-upsert", help="Preview or apply creating or updating a sub-account product.")
+    prod_up.add_argument("--name", required=True)
+    prod_up.add_argument("--product-id", help="Optional existing product ID to update.")
+    prod_up.add_argument("--product-type", default="DIGITAL", choices=["DIGITAL", "PHYSICAL", "SERVICE"])
+    prod_up.add_argument("--description")
+    prod_up.add_argument("--available-in-store", action="store_true", default=True)
+    prod_up.add_argument("--unavailable-in-store", action="store_true")
+    prod_up.add_argument("--apply", action="store_true")
+    prod_up.add_argument("--confirm-location")
+    prod_up.add_argument("--confirm-plan", help="SHA-256 from the reviewed preview.")
+
+    prod_del = sub.add_parser("product-delete", help="Preview or apply deleting a sub-account product.")
+    prod_del.add_argument("--product-id", required=True)
+    prod_del.add_argument("--apply", action="store_true")
+    prod_del.add_argument("--confirm-location")
+    prod_del.add_argument("--confirm-plan", help="SHA-256 from the reviewed preview.")
+
     invs_cmd = sub.add_parser("invoices", help="List invoices in the sub-account via Official API v2.")
     invs_cmd.add_argument("--limit", type=int, default=50)
     invs_cmd.add_argument("--offset", type=int, default=0)
+
+    inv_cr = sub.add_parser("invoice-create", help="Preview or apply creating a sub-account invoice from a JSON payload.")
+    inv_cr.add_argument("--invoice-json", required=True, help="JSON object or file path for POST /invoices/.")
+    inv_cr.add_argument("--apply", action="store_true")
+    inv_cr.add_argument("--confirm-location")
+    inv_cr.add_argument("--confirm-plan", help="SHA-256 from the reviewed preview.")
+
+    inv_snd = sub.add_parser("invoice-send", help="Preview or apply sending a sub-account invoice.")
+    inv_snd.add_argument("--invoice-id", required=True)
+    inv_snd.add_argument("--live-mode", action="store_true")
+    inv_snd.add_argument("--apply", action="store_true")
+    inv_snd.add_argument("--confirm-location")
+    inv_snd.add_argument("--confirm-plan", help="SHA-256 from the reviewed preview.")
+
+    inv_void = sub.add_parser("invoice-void", help="Preview or apply voiding a sub-account invoice.")
+    inv_void.add_argument("--invoice-id", required=True)
+    inv_void.add_argument("--apply", action="store_true")
+    inv_void.add_argument("--confirm-location")
+    inv_void.add_argument("--confirm-plan", help="SHA-256 from the reviewed preview.")
 
     txs_cmd = sub.add_parser("transactions", help="List payment transactions in the sub-account via Official API v2.")
     txs_cmd.add_argument("--limit", type=int, default=50)
@@ -885,6 +1185,24 @@ def parser() -> argparse.ArgumentParser:
 
     soc_posts = sub.add_parser("social-posts", help="List Social Planner posts for GHL_LOCATION_ID.")
     soc_posts.add_argument("--limit", type=int, default=25)
+
+    soc_cr = sub.add_parser("social-post-create", help="Preview or apply creating a Social Planner draft or scheduled post.")
+    soc_cr.add_argument("--account-ids", required=True, help="Comma-separated Social Planner account IDs.")
+    soc_cr.add_argument("--user-id", required=True, help="Sub-account user ID (obtain via subaccount-users).")
+    soc_cr.add_argument("--summary", required=True, help="Post caption/body text.")
+    soc_cr.add_argument("--type", default="post", choices=["post", "story", "reel"])
+    soc_cr.add_argument("--media-urls", help="Optional comma-separated HTTPS media URLs.")
+    soc_cr.add_argument("--schedule-date", help="Optional ISO-8601 schedule timestamp.")
+    soc_cr.add_argument("--status", default="draft", choices=["draft", "scheduled"])
+    soc_cr.add_argument("--apply", action="store_true")
+    soc_cr.add_argument("--confirm-location")
+    soc_cr.add_argument("--confirm-plan", help="SHA-256 from the reviewed preview.")
+
+    soc_del = sub.add_parser("social-post-delete", help="Preview or apply deleting a Social Planner post.")
+    soc_del.add_argument("--post-id", required=True)
+    soc_del.add_argument("--apply", action="store_true")
+    soc_del.add_argument("--confirm-location")
+    soc_del.add_argument("--confirm-plan", help="SHA-256 from the reviewed preview.")
 
     sub.add_parser("x-bridge-status", help="Verify Official X API OAuth 1.0a connection and inspect SQLite X bridge jobs.")
 
@@ -983,7 +1301,7 @@ def parser() -> argparse.ArgumentParser:
     return p
 
 
-def _load_json_or_path(raw: str | None, *, expect_type: type = dict):
+def _load_json_or_path(raw: str | None, *, expect_type: type | tuple[type, ...] = dict):
     if not raw:
         return {} if expect_type is dict else []
     text = raw.strip()
@@ -999,7 +1317,12 @@ def _load_json_or_path(raw: str | None, *, expect_type: type = dict):
     except ValueError as exc:
         raise HighLevelError("Expected valid JSON input.") from exc
     if not isinstance(data, expect_type):
-        expected_label = "JSON array" if expect_type is list else "JSON object"
+        if expect_type is list:
+            expected_label = "JSON array"
+        elif expect_type is dict:
+            expected_label = "JSON object"
+        else:
+            expected_label = "JSON object or array"
         raise HighLevelError(f"Expected a {expected_label}.")
     return data
 
@@ -1084,13 +1407,59 @@ def execute(args, client_factory=Client, backend_factory=BackendClient) -> dict:
             env_var="GHL_PIT",
             required=True,
         )
-        return save_subaccount_profile(
+        saved = save_subaccount_profile(
             profile=args.profile_name,
             location_id=args.location_id,
             pit=str(resolved_pit),
             name=args.name,
             set_default=bool(args.set_default),
         )
+        if getattr(args, "verify", False):
+            verify_client = (
+                client_factory(profile=args.profile_name)
+                if client_factory is Client
+                else client_factory()
+            )
+            probe = probe_live_lanes(verify_client, all_lanes=False)
+            now_iso = datetime.now(timezone.utc).isoformat()
+            record_subaccount_profile_verification(
+                profile=args.profile_name,
+                verified_at=now_iso,
+                location_name=probe.get("location_name"),
+                lanes_summary={
+                    "lanes_passed": probe["lanes_passed"],
+                    "lanes_total": probe["lanes_total"],
+                    "missing_scopes": probe["missing_scopes"],
+                },
+            )
+            refreshed = load_subaccount_config(profile=args.profile_name)
+            refreshed.pop("_resolved_token", None)
+            saved["config"] = refreshed
+            saved["verification"] = probe
+        return saved
+    if args.command == "subaccount-profile-test":
+        target_prof = getattr(args, "profile_name", None) or getattr(args, "profile", None)
+        test_client = (
+            client_factory(profile=target_prof)
+            if (client_factory is Client and target_prof)
+            else client_factory()
+        )
+        probe = probe_live_lanes(test_client, all_lanes=bool(getattr(args, "all_lanes", False)))
+        cfg_now = load_subaccount_config(profile=target_prof)
+        prof_key = target_prof or cfg_now.get("selected_profile")
+        if prof_key and prof_key in (cfg_now.get("profiles") or {}):
+            record_subaccount_profile_verification(
+                profile=str(prof_key),
+                verified_at=datetime.now(timezone.utc).isoformat(),
+                location_name=probe.get("location_name"),
+                lanes_summary={
+                    "lanes_passed": probe["lanes_passed"],
+                    "lanes_total": probe["lanes_total"],
+                    "missing_scopes": probe["missing_scopes"],
+                },
+            )
+        probe["profile"] = prof_key
+        return probe
     if args.command == "subaccount-profile-use":
         return set_default_subaccount_profile(profile=args.profile_name)
     if args.command == "subaccount-profile-delete":
@@ -1918,17 +2287,39 @@ def execute(args, client_factory=Client, backend_factory=BackendClient) -> dict:
         "trigger-link-delete",
         "calendar-update",
         "appointment-create",
+        "appointment-update",
+        "appointment-delete",
         "conversation-send",
+        "conversation-update",
         "subaccount-update",
         "subaccount-rebrand",
         "workflow-status",
         "tag-upsert",
         "tag-delete",
         "contact-upsert",
+        "contact-delete",
         "contact-tag",
         "contact-note",
+        "contact-note-delete",
         "contact-task-upsert",
+        "contact-task-delete",
+        "contact-workflow-add",
+        "contact-workflow-remove",
+        "opportunity-create",
+        "opportunity-upsert",
         "opportunity-update",
+        "opportunity-delete",
+        "object-record-upsert",
+        "object-record-delete",
+        "object-relation-create",
+        "object-relation-delete",
+        "social-post-create",
+        "social-post-delete",
+        "product-upsert",
+        "product-delete",
+        "invoice-create",
+        "invoice-send",
+        "invoice-void",
     }:
         confirmations = bool(args.confirm_location or args.confirm_plan)
         if args.apply and not (args.confirm_location and args.confirm_plan):
@@ -1939,7 +2330,7 @@ def execute(args, client_factory=Client, backend_factory=BackendClient) -> dict:
     prof = getattr(args, "profile", None)
     client = client_factory(profile=prof) if (client_factory is Client and prof) else client_factory()
     if args.command == "doctor":
-        return probe_live_lanes(client)
+        return probe_live_lanes(client, all_lanes=bool(getattr(args, "all_lanes", False)))
     if args.command == "subaccount-audit":
         return subaccount_audit(client)
     if args.command == "subaccount-rebrand-audit":
@@ -2062,6 +2453,37 @@ def execute(args, client_factory=Client, backend_factory=BackendClient) -> dict:
             client,
             conversation_id=args.conversation_id,
             limit=args.limit,
+            last_message_id=getattr(args, "last_message_id", None),
+        )
+    if args.command == "conversation-update":
+        if args.starred and args.unstarred:
+            raise HighLevelError("Pass either --starred or --unstarred, not both.")
+        starred_val = True if args.starred else (False if args.unstarred else None)
+        cu_plan = make_conversation_update_plan(
+            client,
+            conversation_id=args.conversation_id,
+            unread_count=args.unread_count,
+            starred=starred_val,
+        )
+        if not args.apply:
+            return {"mode": "preview", "plan": cu_plan, "writes_sent": 0}
+        return apply_conversation_update_plan(
+            client,
+            cu_plan,
+            confirm_location=args.confirm_location,
+            confirm_plan=args.confirm_plan,
+        )
+    if args.command == "conversation-message-get":
+        return get_conversation_message(
+            client,
+            message_id=args.message_id,
+            full=bool(args.full),
+        )
+    if args.command == "conversation-email-get":
+        return get_conversation_email(
+            client,
+            email_id=args.email_id,
+            full=bool(args.full),
         )
     if args.command == "conversation-send":
         cs_plan = make_conversation_send_plan(
@@ -2086,8 +2508,50 @@ def execute(args, client_factory=Client, backend_factory=BackendClient) -> dict:
         return list_trigger_links(client)
     if args.command == "subaccount-users":
         return list_subaccount_users(client)
+    if args.command == "contact-get":
+        return get_contact(client, contact_id=args.contact_id, full=bool(args.full))
+    if args.command == "contact-delete":
+        cd_plan = make_contact_delete_plan(client, contact_id=args.contact_id)
+        if not args.apply:
+            return {"mode": "preview", "plan": cd_plan, "writes_sent": 0}
+        return apply_contact_delete_plan(
+            client,
+            cd_plan,
+            confirm_location=args.confirm_location,
+            confirm_plan=args.confirm_plan,
+        )
+    if args.command in {"contact-workflow-add", "contact-workflow-remove"}:
+        cw_plan = make_contact_workflow_plan(
+            client,
+            contact_id=args.contact_id,
+            workflow_id=args.workflow_id,
+            remove=(args.command == "contact-workflow-remove"),
+            event_start_time=getattr(args, "event_start_time", None),
+        )
+        if not args.apply:
+            return {"mode": "preview", "plan": cw_plan, "writes_sent": 0}
+        return apply_contact_workflow_plan(
+            client,
+            cw_plan,
+            confirm_location=args.confirm_location,
+            confirm_plan=args.confirm_plan,
+        )
     if args.command == "contact-notes":
         return list_contact_notes(client, contact_id=args.contact_id)
+    if args.command == "contact-note-delete":
+        cnd_plan = make_contact_note_delete_plan(
+            client,
+            contact_id=args.contact_id,
+            note_id=args.note_id,
+        )
+        if not args.apply:
+            return {"mode": "preview", "plan": cnd_plan, "writes_sent": 0}
+        return apply_contact_note_delete_plan(
+            client,
+            cnd_plan,
+            confirm_location=args.confirm_location,
+            confirm_plan=args.confirm_plan,
+        )
     if args.command == "contact-tasks":
         return list_contact_tasks(client, contact_id=args.contact_id)
     if args.command == "contact-task-upsert":
@@ -2109,6 +2573,20 @@ def execute(args, client_factory=Client, backend_factory=BackendClient) -> dict:
             confirm_location=args.confirm_location,
             confirm_plan=args.confirm_plan,
         )
+    if args.command == "contact-task-delete":
+        ctd_plan = make_contact_task_delete_plan(
+            client,
+            contact_id=args.contact_id,
+            task_id=args.task_id,
+        )
+        if not args.apply:
+            return {"mode": "preview", "plan": ctd_plan, "writes_sent": 0}
+        return apply_contact_task_delete_plan(
+            client,
+            ctd_plan,
+            confirm_location=args.confirm_location,
+            confirm_plan=args.confirm_plan,
+        )
     if args.command == "calendar-events":
         return list_calendar_events(
             client,
@@ -2118,6 +2596,8 @@ def execute(args, client_factory=Client, backend_factory=BackendClient) -> dict:
             start_time=args.start_time,
             end_time=args.end_time,
         )
+    if args.command == "appointment-get":
+        return get_appointment(client, event_id=args.event_id)
     if args.command == "appointment-create":
         ap_plan = make_appointment_create_plan(
             client,
@@ -2138,12 +2618,197 @@ def execute(args, client_factory=Client, backend_factory=BackendClient) -> dict:
             confirm_location=args.confirm_location,
             confirm_plan=args.confirm_plan,
         )
+    if args.command == "appointment-update":
+        if args.to_notify and args.no_notify:
+            raise HighLevelError("Pass either --to-notify or --no-notify, not both.")
+        notify_val = True if args.to_notify else (False if args.no_notify else None)
+        au_plan = make_appointment_update_plan(
+            client,
+            event_id=args.event_id,
+            calendar_id=args.calendar_id,
+            start_time=args.start_time,
+            end_time=args.end_time,
+            title=args.title,
+            appointment_status=args.status,
+            assigned_user_id=args.assigned_user_id,
+            address=args.address,
+            notes=args.notes,
+            ignore_free_slot_validation=bool(args.ignore_free_slot_validation),
+            to_notify=notify_val,
+        )
+        if not args.apply:
+            return {"mode": "preview", "plan": au_plan, "writes_sent": 0}
+        return apply_appointment_update_plan(
+            client,
+            au_plan,
+            confirm_location=args.confirm_location,
+            confirm_plan=args.confirm_plan,
+        )
+    if args.command == "appointment-delete":
+        ad_plan = make_appointment_delete_plan(client, event_id=args.event_id)
+        if not args.apply:
+            return {"mode": "preview", "plan": ad_plan, "writes_sent": 0}
+        return apply_appointment_delete_plan(
+            client,
+            ad_plan,
+            confirm_location=args.confirm_location,
+            confirm_plan=args.confirm_plan,
+        )
+    if args.command == "form-submissions":
+        return list_form_submissions(
+            client,
+            form_id=args.form_id,
+            query=args.query,
+            start_at=args.start_at,
+            end_at=args.end_at,
+            page=args.page,
+            limit=args.limit,
+            full=bool(args.full),
+        )
+    if args.command == "survey-submissions":
+        return list_survey_submissions(
+            client,
+            survey_id=args.survey_id,
+            query=args.query,
+            start_at=args.start_at,
+            end_at=args.end_at,
+            page=args.page,
+            limit=args.limit,
+            full=bool(args.full),
+        )
+    if args.command == "object-record-get":
+        return get_object_record(client, object_key=args.object_key, record_id=args.record_id)
+    if args.command == "object-record-upsert":
+        props = _load_json_or_path(args.properties_json, expect_type=dict)
+        oru_plan = make_object_record_upsert_plan(
+            client,
+            object_key=args.object_key,
+            properties=props,
+            record_id=args.record_id,
+        )
+        if not args.apply:
+            return {"mode": "preview", "plan": oru_plan, "writes_sent": 0}
+        return apply_object_record_upsert_plan(
+            client,
+            oru_plan,
+            confirm_location=args.confirm_location,
+            confirm_plan=args.confirm_plan,
+        )
+    if args.command == "object-record-delete":
+        ord_plan = make_object_record_delete_plan(
+            client,
+            object_key=args.object_key,
+            record_id=args.record_id,
+        )
+        if not args.apply:
+            return {"mode": "preview", "plan": ord_plan, "writes_sent": 0}
+        return apply_object_record_delete_plan(
+            client,
+            ord_plan,
+            confirm_location=args.confirm_location,
+            confirm_plan=args.confirm_plan,
+        )
+    if args.command == "object-relations":
+        return list_object_relations(
+            client,
+            record_id=args.record_id,
+            skip=args.skip,
+            limit=args.limit,
+        )
+    if args.command == "object-relation-create":
+        orc_plan = make_object_relation_create_plan(
+            client,
+            association_id=args.association_id,
+            first_record_id=args.first_record_id,
+            second_record_id=args.second_record_id,
+        )
+        if not args.apply:
+            return {"mode": "preview", "plan": orc_plan, "writes_sent": 0}
+        return apply_object_relation_create_plan(
+            client,
+            orc_plan,
+            confirm_location=args.confirm_location,
+            confirm_plan=args.confirm_plan,
+        )
+    if args.command == "object-relation-delete":
+        oreld_plan = make_object_relation_delete_plan(client, relation_id=args.relation_id)
+        if not args.apply:
+            return {"mode": "preview", "plan": oreld_plan, "writes_sent": 0}
+        return apply_object_relation_delete_plan(
+            client,
+            oreld_plan,
+            confirm_location=args.confirm_location,
+            confirm_plan=args.confirm_plan,
+        )
     if args.command == "medias":
         return list_media_files(client, limit=args.limit, query_str=args.query)
     if args.command == "products":
         return list_products(client, limit=args.limit)
+    if args.command == "product-upsert":
+        avail = False if getattr(args, "unavailable_in_store", False) else bool(getattr(args, "available_in_store", True))
+        pu_plan = make_product_upsert_plan(
+            client,
+            name=args.name,
+            product_id=args.product_id,
+            product_type=args.product_type,
+            description=args.description,
+            available_in_store=avail,
+        )
+        if not args.apply:
+            return {"mode": "preview", "plan": pu_plan, "writes_sent": 0}
+        return apply_product_upsert_plan(
+            client,
+            pu_plan,
+            confirm_location=args.confirm_location,
+            confirm_plan=args.confirm_plan,
+        )
+    if args.command == "product-delete":
+        pd_plan = make_product_delete_plan(client, product_id=args.product_id)
+        if not args.apply:
+            return {"mode": "preview", "plan": pd_plan, "writes_sent": 0}
+        return apply_product_delete_plan(
+            client,
+            pd_plan,
+            confirm_location=args.confirm_location,
+            confirm_plan=args.confirm_plan,
+        )
     if args.command == "invoices":
         return list_invoices(client, limit=args.limit, offset=args.offset)
+    if args.command == "invoice-create":
+        inv_payload = _load_json_or_path(args.invoice_json, expect_type=dict)
+        ic_plan = make_invoice_create_plan(client, invoice_payload=inv_payload)
+        if not args.apply:
+            return {"mode": "preview", "plan": ic_plan, "writes_sent": 0}
+        return apply_invoice_create_plan(
+            client,
+            ic_plan,
+            confirm_location=args.confirm_location,
+            confirm_plan=args.confirm_plan,
+        )
+    if args.command == "invoice-send":
+        is_plan = make_invoice_send_plan(
+            client,
+            invoice_id=args.invoice_id,
+            live_mode=bool(args.live_mode),
+        )
+        if not args.apply:
+            return {"mode": "preview", "plan": is_plan, "writes_sent": 0}
+        return apply_invoice_send_plan(
+            client,
+            is_plan,
+            confirm_location=args.confirm_location,
+            confirm_plan=args.confirm_plan,
+        )
+    if args.command == "invoice-void":
+        iv_plan = make_invoice_void_plan(client, invoice_id=args.invoice_id)
+        if not args.apply:
+            return {"mode": "preview", "plan": iv_plan, "writes_sent": 0}
+        return apply_invoice_void_plan(
+            client,
+            iv_plan,
+            confirm_location=args.confirm_location,
+            confirm_plan=args.confirm_plan,
+        )
     if args.command == "transactions":
         return list_transactions(client, limit=args.limit, offset=args.offset)
     if args.command == "blogs":
@@ -2153,7 +2818,7 @@ def execute(args, client_factory=Client, backend_factory=BackendClient) -> dict:
     if args.command == "custom-values":
         return list_custom_values(client)
     if args.command == "custom-fields":
-        return list_custom_fields(client)
+        return list_custom_fields(client, model=getattr(args, "model", None))
     if args.command == "pipelines":
         return list_pipelines(client)
     if args.command == "calendars":
@@ -2218,7 +2883,21 @@ def execute(args, client_factory=Client, backend_factory=BackendClient) -> dict:
             confirm_plan=args.confirm_plan,
         )
     if args.command == "contacts":
-        return search_contacts(client, query=args.query, limit=args.limit, full=args.full)
+        filters_val = (
+            _load_json_or_path(args.filters_json, expect_type=list)
+            if getattr(args, "filters_json", None)
+            else None
+        )
+        return search_contacts(
+            client,
+            query=args.query,
+            limit=args.limit,
+            full=args.full,
+            start_after=getattr(args, "start_after", None),
+            start_after_id=getattr(args, "start_after_id", None),
+            page=getattr(args, "page", None),
+            filters=filters_val,
+        )
     if args.command == "opportunities":
         return search_opportunities(
             client,
@@ -2226,13 +2905,116 @@ def execute(args, client_factory=Client, backend_factory=BackendClient) -> dict:
             stage_id=args.stage_id,
             status=args.status,
             limit=args.limit,
+            page=getattr(args, "page", None),
+            start_after=getattr(args, "start_after", None),
+            start_after_id=getattr(args, "start_after_id", None),
+            contact_id=getattr(args, "contact_id", None),
+            assigned_to=getattr(args, "assigned_to", None),
+            query=getattr(args, "query", None),
+        )
+    if args.command == "opportunity-get":
+        return get_opportunity(client, opportunity_id=args.opportunity_id)
+    if args.command == "opportunity-create":
+        cf_val = (
+            _load_json_or_path(args.custom_fields_json, expect_type=(dict, list))
+            if getattr(args, "custom_fields_json", None)
+            else None
+        )
+        oc_plan = make_opportunity_create_plan(
+            client,
+            pipeline_id=args.pipeline_id,
+            contact_id=args.contact_id,
+            title=args.title,
+            stage_id=args.stage_id,
+            status=args.status,
+            monetary_value=args.monetary_value,
+            assigned_to=args.assigned_to,
+            custom_fields=cf_val,
+        )
+        if not args.apply:
+            return {"mode": "preview", "plan": oc_plan, "writes_sent": 0}
+        return apply_opportunity_create_plan(
+            client,
+            oc_plan,
+            confirm_location=args.confirm_location,
+            confirm_plan=args.confirm_plan,
+        )
+    if args.command == "opportunity-upsert":
+        ou_plan = make_opportunity_upsert_plan(
+            client,
+            pipeline_id=args.pipeline_id,
+            contact_id=args.contact_id,
+            title=args.title,
+            stage_id=args.stage_id,
+            status=args.status,
+            monetary_value=args.monetary_value,
+            assigned_to=args.assigned_to,
+        )
+        if not args.apply:
+            return {"mode": "preview", "plan": ou_plan, "writes_sent": 0}
+        return apply_opportunity_upsert_plan(
+            client,
+            ou_plan,
+            confirm_location=args.confirm_location,
+            confirm_plan=args.confirm_plan,
+        )
+    if args.command == "opportunity-delete":
+        od_plan = make_opportunity_delete_plan(client, opportunity_id=args.opportunity_id)
+        if not args.apply:
+            return {"mode": "preview", "plan": od_plan, "writes_sent": 0}
+        return apply_opportunity_delete_plan(
+            client,
+            od_plan,
+            confirm_location=args.confirm_location,
+            confirm_plan=args.confirm_plan,
         )
     if args.command == "conversations":
-        return triage_conversations(client, limit=args.limit)
+        return triage_conversations(
+            client,
+            limit=args.limit,
+            start_after_date=getattr(args, "start_after_date", None),
+            status=getattr(args, "status", None),
+            query=getattr(args, "query", None),
+        )
     if args.command == "social-accounts":
         return list_social_accounts(client)
     if args.command == "social-posts":
         return list_social_posts(client, limit=args.limit)
+    if args.command == "social-post-create":
+        acct_list = [x.strip() for x in args.account_ids.split(",") if x.strip()]
+        media_list = (
+            [x.strip() for x in args.media_urls.split(",") if x.strip()]
+            if getattr(args, "media_urls", None)
+            else None
+        )
+        spc_plan = make_social_post_create_plan(
+            client,
+            account_ids=acct_list,
+            user_id=args.user_id,
+            summary=args.summary,
+            post_type=args.type,
+            media_urls=media_list,
+            schedule_date=args.schedule_date,
+            status=args.status,
+        )
+        if not args.apply:
+            return {"mode": "preview", "plan": spc_plan, "writes_sent": 0}
+        return apply_social_post_create_plan(
+            client,
+            spc_plan,
+            confirm_location=args.confirm_location,
+            confirm_plan=args.confirm_plan,
+        )
+    if args.command == "social-post-delete":
+        spd_plan = make_social_post_delete_plan(client, post_id=args.post_id)
+        if not args.apply:
+            return {"mode": "preview", "plan": spd_plan, "writes_sent": 0}
+        return apply_social_post_delete_plan(
+            client,
+            spd_plan,
+            confirm_location=args.confirm_location,
+            confirm_plan=args.confirm_plan,
+        )
     if args.command == "x-bridge-status":
         x_client = XOfficialClient()
         bridge = GhlXBridge()
@@ -2277,15 +3059,36 @@ def execute(args, client_factory=Client, backend_factory=BackendClient) -> dict:
         )
 
     if args.command == "contact-upsert":
+        if getattr(args, "dnd", False) and getattr(args, "no_dnd", False):
+            raise HighLevelError("Pass either --dnd or --no-dnd, not both.")
+        dnd_val = True if getattr(args, "dnd", False) else (False if getattr(args, "no_dnd", False) else None)
         tag_list = [x.strip() for x in args.tags.split(",") if x.strip()] if args.tags else None
+        cf_val = (
+            _load_json_or_path(args.custom_fields_json, expect_type=(dict, list))
+            if getattr(args, "custom_fields_json", None)
+            else None
+        )
         c_plan = make_contact_upsert_plan(
             client,
+            contact_id=getattr(args, "contact_id", None),
             email=args.email,
             phone=args.phone,
             first_name=args.first_name,
             last_name=args.last_name,
             name=args.name,
             tags=tag_list,
+            company_name=getattr(args, "company_name", None),
+            address1=getattr(args, "address1", None),
+            city=getattr(args, "city", None),
+            state=getattr(args, "state", None),
+            postal_code=getattr(args, "postal_code", None),
+            country=getattr(args, "country", None),
+            website=getattr(args, "website", None),
+            timezone_str=getattr(args, "timezone", None),
+            source=getattr(args, "source", None),
+            dnd=dnd_val,
+            assigned_to=getattr(args, "assigned_to", None),
+            custom_fields=cf_val,
         )
         if not args.apply:
             return {"mode": "preview", "plan": c_plan, "writes_sent": 0}
@@ -2329,6 +3132,11 @@ def execute(args, client_factory=Client, backend_factory=BackendClient) -> dict:
         )
 
     if args.command == "opportunity-update":
+        cf_val = (
+            _load_json_or_path(args.custom_fields_json, expect_type=(dict, list))
+            if getattr(args, "custom_fields_json", None)
+            else None
+        )
         o_plan = make_opportunity_update_plan(
             client,
             opportunity_id=args.opportunity_id,
@@ -2336,6 +3144,9 @@ def execute(args, client_factory=Client, backend_factory=BackendClient) -> dict:
             status=args.status,
             monetary_value=args.monetary_value,
             title=args.title,
+            lost_reason_id=getattr(args, "lost_reason_id", None),
+            assigned_to=getattr(args, "assigned_to", None),
+            custom_fields=cf_val,
         )
         if not args.apply:
             return {"mode": "preview", "plan": o_plan, "writes_sent": 0}
@@ -2373,6 +3184,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     except HighLevelError as exc:
         err_payload: dict[str, object] = {"ok": False, "error": str(exc)}
+        if getattr(exc, "status_code", None) is not None:
+            err_payload["status_code"] = getattr(exc, "status_code")
+        if getattr(exc, "error_code", None) is not None:
+            err_payload["error_code"] = getattr(exc, "error_code")
+        if getattr(exc, "error_kind", None) is not None:
+            err_payload["error_kind"] = getattr(exc, "error_kind")
         if hasattr(exc, "location_id") and getattr(exc, "location_id") is not None:
             err_payload["location_id"] = getattr(exc, "location_id")
         if hasattr(exc, "user_id") and getattr(exc, "user_id") is not None:

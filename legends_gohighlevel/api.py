@@ -20,6 +20,7 @@ from . import __version__
 API_ROOT = "https://services.leadconnectorhq.com"
 BACKEND_ROOT = "https://backend.leadconnectorhq.com"
 API_VERSION = "2021-07-28"
+API_VERSION_2021_04 = "2021-04-15"
 API_VERSION_V3 = "v3"
 ID_RE = re.compile(r"[A-Za-z0-9_-]{8,64}\Z")
 OBJECT_KEY_RE = re.compile(r"[A-Za-z0-9._-]{2,80}\Z")
@@ -33,30 +34,37 @@ ALLOWED_PATHS = (
     re.compile(r"/locations/[A-Za-z0-9_-]{8,64}/tags(?:/[A-Za-z0-9_-]{8,64})?\Z"),
     re.compile(r"/users/\Z"),
     re.compile(r"/contacts/\Z"),
+    re.compile(r"/contacts/search\Z"),
     re.compile(r"/contacts/upsert\Z"),
-    re.compile(r"/contacts/[A-Za-z0-9_-]{8,64}(?:/(?:tags|notes|tasks(?:/[A-Za-z0-9_-]{8,64})?|appointments))?\Z"),
+    re.compile(
+        r"/contacts/[A-Za-z0-9_-]{8,64}"
+        r"(?:/(?:tags|notes(?:/[A-Za-z0-9_-]{8,64})?|tasks(?:/[A-Za-z0-9_-]{8,64})?|workflow/[A-Za-z0-9_-]{8,64}|appointments))?\Z"
+    ),
     re.compile(r"/opportunities/pipelines(?:/[A-Za-z0-9_-]{8,64})?\Z"),
     re.compile(r"/opportunities/search\Z"),
+    re.compile(r"/opportunities/upsert\Z"),
     re.compile(r"/opportunities/\Z"),
-    re.compile(r"/opportunities/[A-Za-z0-9_-]{8,64}\Z"),
+    re.compile(r"/opportunities/[A-Za-z0-9_-]{8,64}(?:/status)?\Z"),
     re.compile(r"/calendars/\Z"),
     re.compile(r"/calendars/events(?:/appointments(?:/[A-Za-z0-9_-]{8,64})?)?\Z"),
+    re.compile(r"/calendars/events/(?!appointments\Z)[A-Za-z0-9_-]{8,64}\Z"),
     re.compile(r"/calendars/[A-Za-z0-9_-]{8,64}(?:/free-slots)?\Z"),
     re.compile(r"/conversations/search\Z"),
     re.compile(r"/conversations/messages\Z"),
+    re.compile(r"/conversations/messages/(?:email/)?[A-Za-z0-9_-]{8,64}\Z"),
     re.compile(r"/conversations/[A-Za-z0-9_-]{8,64}(?:/messages)?\Z"),
     re.compile(r"/workflows/\Z"),
     re.compile(r"/workflows/search\Z"),
     re.compile(r"/workflows/step-types\Z"),
     re.compile(r"/workflows/definition/validate\Z"),
     re.compile(r"/workflows/[A-Za-z0-9_-]{8,64}(?:/(?:definition|status|logs|logs/aggregate))?\Z"),
-    re.compile(r"/forms/\Z"),
-    re.compile(r"/surveys/\Z"),
+    re.compile(r"/forms/(?:submissions)?\Z"),
+    re.compile(r"/surveys/(?:submissions)?\Z"),
     re.compile(r"/emails/builder\Z"),
     re.compile(r"/links/(?:[A-Za-z0-9_-]{8,64})?\Z"),
     re.compile(r"/medias/files\Z"),
-    re.compile(r"/products/\Z"),
-    re.compile(r"/invoices/\Z"),
+    re.compile(r"/products/(?:[A-Za-z0-9_-]{8,64})?\Z"),
+    re.compile(r"/invoices/(?:[A-Za-z0-9_-]{8,64}(?:/(?:send|void))?)?\Z"),
     re.compile(r"/payments/transactions\Z"),
     re.compile(r"/blogs/site/all\Z"),
     re.compile(r"/funnels/funnel/list\Z"),
@@ -65,8 +73,10 @@ ALLOWED_PATHS = (
     re.compile(r"/objects/\Z"),
     re.compile(r"/objects/[A-Za-z0-9._-]{2,80}\Z"),
     re.compile(r"/objects/[A-Za-z0-9._-]{2,80}/records/search\Z"),
+    re.compile(r"/objects/[A-Za-z0-9._-]{2,80}/records(?:/[A-Za-z0-9_-]{8,64})?\Z"),
     re.compile(r"/associations/\Z"),
     re.compile(r"/associations/objectKey/[A-Za-z0-9._-]{2,80}\Z"),
+    re.compile(r"/associations/relations(?:/[A-Za-z0-9_-]{8,64})?\Z"),
     re.compile(r"/voice-ai/agents(?:/[A-Za-z0-9_-]{8,64})?\Z"),
     re.compile(r"/voice-ai/dashboard/call-logs(?:/[A-Za-z0-9_-]{8,64})?\Z"),
     re.compile(r"/conversation-ai/agents/search\Z"),
@@ -201,14 +211,27 @@ ALLOWED_CLIENT_WRITE_PATHS = (
     re.compile(r"/locations/[A-Za-z0-9_-]{8,64}/customFields(?:/[A-Za-z0-9_-]{8,64})?\Z"),
     re.compile(r"/locations/[A-Za-z0-9_-]{8,64}/tags(?:/[A-Za-z0-9_-]{8,64})?\Z"),
     re.compile(r"/contacts/\Z"),
+    re.compile(r"/contacts/search\Z"),
     re.compile(r"/contacts/upsert\Z"),
-    re.compile(r"/contacts/[A-Za-z0-9_-]{8,64}(?:/(?:tags|notes|tasks(?:/[A-Za-z0-9_-]{8,64})?))?\Z"),
-    re.compile(r"/opportunities/[A-Za-z0-9_-]{8,64}\Z"),
+    re.compile(
+        r"/contacts/[A-Za-z0-9_-]{8,64}"
+        r"(?:/(?:tags|notes(?:/[A-Za-z0-9_-]{8,64})?|tasks(?:/[A-Za-z0-9_-]{8,64})?|workflow/[A-Za-z0-9_-]{8,64}))?\Z"
+    ),
+    re.compile(r"/opportunities/\Z"),
+    re.compile(r"/opportunities/search\Z"),
+    re.compile(r"/opportunities/upsert\Z"),
+    re.compile(r"/opportunities/[A-Za-z0-9_-]{8,64}(?:/status)?\Z"),
     re.compile(r"/calendars/[A-Za-z0-9_-]{8,64}\Z"),
     re.compile(r"/calendars/events/appointments(?:/[A-Za-z0-9_-]{8,64})?\Z"),
+    re.compile(r"/calendars/events/(?!appointments\Z)[A-Za-z0-9_-]{8,64}\Z"),
+    re.compile(r"/conversations/[A-Za-z0-9_-]{8,64}\Z"),
     re.compile(r"/conversations/messages\Z"),
     re.compile(r"/links/(?:[A-Za-z0-9_-]{8,64})?\Z"),
     re.compile(r"/objects/[A-Za-z0-9._-]{2,80}/records/search\Z"),
+    re.compile(r"/objects/[A-Za-z0-9._-]{2,80}/records(?:/[A-Za-z0-9_-]{8,64})?\Z"),
+    re.compile(r"/associations/relations(?:/[A-Za-z0-9_-]{8,64})?\Z"),
+    re.compile(r"/products/(?:[A-Za-z0-9_-]{8,64})?\Z"),
+    re.compile(r"/invoices/(?:[A-Za-z0-9_-]{8,64}(?:/(?:send|void))?)?\Z"),
     re.compile(r"/workflows/search\Z"),
     re.compile(r"/workflows/definition/validate\Z"),
     re.compile(r"/workflows/[A-Za-z0-9_-]{8,64}/(?:status|definition)\Z"),
@@ -223,6 +246,11 @@ _SECRET_PATTERNS = (
     re.compile(r"\bpit-[A-Za-z0-9_-]{6,}\b"),
     re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"),
     re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._-]{8,}"),
+)
+_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_PHONE_PATTERNS = (
+    re.compile(r"(?<!\w)\+\d{10,15}(?!\w)"),
+    re.compile(r"(?<!\w)(?:\+?\d{1,3}[\s.-])?(?:\(\d{3}\)|\d{3})[\s.-]\d{3}[\s.-]\d{4}(?!\w)"),
 )
 
 _WORKER_INDEXEDDB_SCRIPT = r"""
@@ -267,6 +295,19 @@ console.log(JSON.stringify({ token: bestTok, exp: bestExp, user_id: bestUser }))
 class HighLevelError(Exception):
     """Actionable error safe to display without leaking tokens or raw provider bodies."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        error_code: str | None = None,
+        error_kind: str | None = None,
+    ):
+        super().__init__(message)
+        self.status_code = status_code
+        self.error_code = error_code
+        self.error_kind = error_kind
+
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -300,6 +341,22 @@ def scrub_secrets(text: str) -> str:
     cleaned = str(text or "")
     for pat in _SECRET_PATTERNS:
         cleaned = pat.sub("[REDACTED]", cleaned)
+    return cleaned
+
+
+def scrub_pii(text: str) -> str:
+    """Redact reflected email addresses and phone numbers from provider error messages."""
+    cleaned = _EMAIL_RE.sub("[REDACTED_EMAIL]", str(text or ""))
+    for pat in _PHONE_PATTERNS:
+        cleaned = pat.sub("[REDACTED_PHONE]", cleaned)
+    return cleaned
+
+
+def scrub_error_text(text: str, *, max_len: int = 350) -> str:
+    """Scrub secrets and reflected PII from provider error strings and bound length."""
+    cleaned = " ".join(scrub_pii(scrub_secrets(text)).split())
+    if len(cleaned) > max_len:
+        return cleaned[: max_len - 3] + "..."
     return cleaned
 
 
@@ -424,11 +481,17 @@ def load_subaccount_config(profile: str | None = None) -> dict[str, Any]:
 
     env_tok = os.environ.get("GHL_PIT") or os.environ.get("GHL_ACCESS_TOKEN") or ""
     env_loc = os.environ.get("GHL_LOCATION_ID") or ""
+    env_override_vars = [
+        name
+        for name in ("GHL_PIT", "GHL_ACCESS_TOKEN", "GHL_LOCATION_ID")
+        if (os.environ.get(name) or "").strip()
+    ]
 
     file_tok = str(prof_entry.get("pit") or prof_entry.get("token") or file_cfg.get("pit") or file_cfg.get("token") or "").strip()
     file_loc = str(prof_entry.get("location_id") or file_cfg.get("location_id") or "").strip()
 
     explicit_profile = bool(profile and profile in raw_profiles)
+    env_override = False
     if explicit_profile and file_tok and file_loc:
         resolved_tok = file_tok
         resolved_loc = file_loc
@@ -436,33 +499,78 @@ def load_subaccount_config(profile: str | None = None) -> dict[str, Any]:
     else:
         resolved_tok = env_tok.strip() or file_tok
         resolved_loc = env_loc.strip() or file_loc
+        env_override = bool(env_override_vars)
         source = (
             "env:GHL_PIT+GHL_LOCATION_ID"
             if (env_tok.strip() and env_loc.strip())
-            else (f"config:{cfg_path}#{selected_profile}" if (file_tok and file_loc) else "unconfigured")
+            else (
+                f"env+config:{cfg_path}#{selected_profile}"
+                if (env_override and resolved_tok and resolved_loc)
+                else (f"config:{cfg_path}#{selected_profile}" if (file_tok and file_loc) else "unconfigured")
+            )
         )
 
     profiles_summary = {}
     for pname, pval in raw_profiles.items():
         if isinstance(pval, dict):
             ptok = str(pval.get("pit") or pval.get("token") or "").strip()
-            profiles_summary[pname] = {
+            entry_summary: dict[str, Any] = {
                 "name": pval.get("name") or pname,
                 "location_id": pval.get("location_id"),
                 "token_masked": _mask_token(ptok),
             }
+            if pval.get("verified_at"):
+                entry_summary["verified_at"] = pval.get("verified_at")
+            if pval.get("location_name"):
+                entry_summary["location_name"] = pval.get("location_name")
+            if pval.get("lanes_summary") is not None:
+                entry_summary["lanes_summary"] = pval.get("lanes_summary")
+            profiles_summary[pname] = entry_summary
 
-    return {
+    default_prof = file_cfg.get("default_profile")
+    out: dict[str, Any] = {
         "config_path": str(cfg_path),
         "config_file_present": cfg_path.is_file(),
+        "default_profile": default_prof,
         "selected_profile": selected_profile,
         "source": source,
+        "env_override": env_override,
+        "env_override_vars": env_override_vars,
         "location_id": resolved_loc,
         "token_present": bool(resolved_tok),
         "token_masked": _mask_token(resolved_tok),
         "profiles": profiles_summary,
         "_resolved_token": resolved_tok,
     }
+    if env_override and default_prof:
+        out["env_override_warning"] = (
+            f"Environment variables ({', '.join(env_override_vars)}) override default_profile '{default_prof}'; "
+            "pass --profile <name> to target a saved profile explicitly."
+        )
+    return out
+
+
+def record_subaccount_profile_verification(
+    *,
+    profile: str,
+    verified_at: str,
+    location_name: str | None = None,
+    lanes_summary: dict[str, Any] | None = None,
+) -> None:
+    """Persist non-secret verification metadata onto an existing saved profile in config.json."""
+    prof_name = (profile or "").strip()
+    cfg_path, file_cfg = _read_raw_subaccount_config()
+    profiles = file_cfg.get("profiles") if isinstance(file_cfg.get("profiles"), dict) else {}
+    entry = profiles.get(prof_name)
+    if not isinstance(entry, dict):
+        return
+    entry["verified_at"] = verified_at
+    if location_name:
+        entry["location_name"] = location_name
+    if lanes_summary is not None:
+        entry["lanes_summary"] = lanes_summary
+    file_cfg["profiles"] = profiles
+    _write_raw_subaccount_config(cfg_path, file_cfg)
 
 
 def _read_raw_subaccount_config() -> tuple[Path, dict[str, Any]]:
@@ -779,6 +887,7 @@ class Client:
             "burst_interval_ms": "x-ratelimit-interval-milliseconds",
             "daily_limit": "x-ratelimit-limit-daily",
             "daily_remaining": "x-ratelimit-daily-remaining",
+            "daily_reset_ms": "x-ratelimit-daily-reset",
         }
         for key, header_name in mapping.items():
             raw = headers.get(header_name)
@@ -788,6 +897,92 @@ class Client:
                 except ValueError:
                     out[key] = str(raw)
         return out
+
+    def _classify_http_error(
+        self,
+        status_code: int,
+        err_raw: str,
+    ) -> tuple[str, str | None, str | None]:
+        """Parse provider error body safely, scrub secrets and PII, and classify actionable hints."""
+        parsed: dict[str, Any] = {}
+        try:
+            loaded = json.loads(err_raw) if err_raw.strip() else {}
+            if isinstance(loaded, dict):
+                parsed = loaded
+        except ValueError:
+            parsed = {}
+
+        raw_msg = parsed.get("message")
+        if isinstance(raw_msg, list):
+            msg_joined = "; ".join(str(item) for item in raw_msg if item is not None and str(item).strip())
+        elif raw_msg is not None:
+            msg_joined = str(raw_msg)
+        else:
+            msg_joined = ""
+
+        error_code = str(parsed.get("code") or "").strip() or None
+        scrubbed_msg = scrub_error_text(msg_joined, max_len=350) if msg_joined else ""
+        low_all = f"{err_raw} {msg_joined}".lower()
+
+        if status_code == 403:
+            if "WORKFLOW_API_NOT_ENABLED_FOR_LOCATION" in err_raw or error_code == "WORKFLOW_API_NOT_ENABLED_FOR_LOCATION":
+                return (
+                    " (WORKFLOW_API_NOT_ENABLED_FOR_LOCATION: HighLevel Workflows API v3 beta is not enabled on this location yet; use contact-workflow-add/remove or agency-workflow-xray/workflow-bulk-status)",
+                    "WORKFLOW_API_NOT_ENABLED_FOR_LOCATION",
+                    "workflow_v3_beta_disabled",
+                )
+            if "scope" in low_all or "not authorized for this scope" in low_all:
+                detail = f": {scrubbed_msg}" if scrubbed_msg else ""
+                return (
+                    f" (missing_scope{detail}; enable the required scope in Settings > Private Integrations)",
+                    error_code or "MISSING_SCOPE",
+                    "missing_scope",
+                )
+            if "does not have access to this location" in low_all or ("location" in low_all and ("mismatch" in low_all or "access" in low_all)):
+                detail = f": {scrubbed_msg}" if scrubbed_msg else ""
+                return (
+                    f" (location_mismatch{detail}; verify GHL_LOCATION_ID matches the sub-account that issued this PIT)",
+                    error_code or "LOCATION_MISMATCH",
+                    "location_mismatch",
+                )
+            if any(tok in low_all for tok in ("plan", "subscription", "upgrade", "not enabled for this")):
+                detail = f": {scrubbed_msg}" if scrubbed_msg else ""
+                return (
+                    f" (plan_gated{detail}; feature may be plan-gated on this sub-account)",
+                    error_code or "PLAN_GATED",
+                    "plan_gated",
+                )
+            if scrubbed_msg:
+                return (f" ({scrubbed_msg})", error_code, "forbidden")
+            return ("", error_code, "forbidden")
+
+        if status_code in {400, 422}:
+            if "calendar is inactive" in low_all:
+                return (" (Calendar is inactive in HighLevel Settings > Calendars)", error_code, "validation_error")
+            if scrubbed_msg:
+                return (f" (validation: {scrubbed_msg})", error_code, "validation_error")
+            return ("", error_code, "validation_error")
+
+        if status_code == 401:
+            detail = f": {scrubbed_msg}" if scrubbed_msg else ""
+            return (
+                f" (unauthorized{detail}; check GHL_PIT / GHL_ACCESS_TOKEN or 90-day PIT rotation)",
+                error_code or "UNAUTHORIZED",
+                "unauthorized",
+            )
+
+        if status_code == 429:
+            rl_parts = []
+            if self.last_rate_limits.get("burst_interval_ms") is not None:
+                rl_parts.append(f"burst_interval_ms={self.last_rate_limits['burst_interval_ms']}")
+            if self.last_rate_limits.get("daily_reset_ms") is not None:
+                rl_parts.append(f"daily_reset_ms={self.last_rate_limits['daily_reset_ms']}")
+            suffix = f": {', '.join(rl_parts)}" if rl_parts else ""
+            return (f" (rate_limited{suffix})", error_code or "RATE_LIMITED", "rate_limited")
+
+        if scrubbed_msg:
+            return (f" ({scrubbed_msg})", error_code, None)
+        return ("", error_code, None)
 
     def request(
         self,
@@ -801,7 +996,7 @@ class Client:
             raise HighLevelError("Unsupported HighLevel API path.")
         if method not in {"GET", "POST", "PUT", "DELETE"}:
             raise HighLevelError("Unsupported HTTP method.")
-        if version not in {API_VERSION, API_VERSION_V3}:
+        if version not in {API_VERSION, API_VERSION_2021_04, API_VERSION_V3}:
             raise HighLevelError("Unsupported HighLevel API Version header.")
         if method in {"POST", "PUT", "DELETE"} and not self._allowed_write_path(path):
             raise HighLevelError("Write method is restricted to reviewed single-resource CRM endpoints.")
@@ -837,18 +1032,18 @@ class Client:
             result = json.loads(text_body)
         except urllib.error.HTTPError as exc:
             self.last_rate_limits = self._extract_rate_limits(getattr(exc, "headers", None))
-            err_hint = ""
+            err_raw = ""
             try:
-                err_raw = exc.read(1024).decode("utf-8", errors="ignore")
-                if "WORKFLOW_API_NOT_ENABLED_FOR_LOCATION" in err_raw:
-                    err_hint = " (WORKFLOW_API_NOT_ENABLED_FOR_LOCATION: HighLevel Workflows API v3 beta is not enabled on this location yet)"
-                elif "Calendar is inactive" in err_raw:
-                    err_hint = " (Calendar is inactive in HighLevel Settings > Calendars)"
+                err_raw = exc.read(4096).decode("utf-8", errors="ignore")
             except Exception:
                 pass
+            err_hint, error_code, error_kind = self._classify_http_error(exc.code, err_raw)
             raise HighLevelError(
                 f"HighLevel HTTP {exc.code}{err_hint}; inspect token scopes, location ID, or service status. "
-                "No automatic retry. A failed write may have reached the service."
+                "No automatic retry. A failed write may have reached the service.",
+                status_code=exc.code,
+                error_code=error_code,
+                error_kind=error_kind,
             ) from None
         except (urllib.error.URLError, TimeoutError, OSError):
             raise HighLevelError(

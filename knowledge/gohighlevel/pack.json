@@ -2,7 +2,7 @@
   "schema": "legends.knowledge-pack/v1",
   "id": "gohighlevel",
   "module": "legends-gohighlevel",
-  "version": "0.3.8",
+  "version": "0.4.0",
   "entrypoint": "index.md",
   "files": [
     {
@@ -11,11 +11,11 @@
     },
     {
       "path": "authentication.md",
-      "sha256": "cb7d35699f8376a9cb63a3b1044840c5eb212bba33599d2cb7aff9c761b2959e"
+      "sha256": "3de3978a1fa19a1af9897bd538d07873ff93ece7f3a31b8840dcda6e8205ab0b"
     },
     {
       "path": "crm-operations.md",
-      "sha256": "446c0c68f705b4798a0f3169f9d0c10c9e186f600cccca0c9c0c365bd8bde8df"
+      "sha256": "ccb75c64044f466f8738376f980dad7e5bbd299e708c127f92221ba0c327d56a"
     },
     {
       "path": "email-and-deliverability.md",
@@ -47,7 +47,7 @@
     },
     {
       "path": "troubleshooting.md",
-      "sha256": "b75d171c077d11fcaa4b427edc8958308a3ea855c26809947ccf3efb2befbce2"
+      "sha256": "d19262faff8ee4834d6d1391c5db54ee60dad9f8658c819926fbca04e8788110"
     }
   ],
   "ontology": {

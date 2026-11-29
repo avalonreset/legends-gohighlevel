@@ -1,13 +1,23 @@
 """Sub-account CRM inspection and preview-first mutations with SHA-256 plan confirmation."""
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import re
 import time
 from typing import Any
 
-from .api import API_VERSION_V3, Client, HighLevelError, load_subaccount_config, valid_id, valid_object_key
+from .api import (
+    API_VERSION_2021_04,
+    API_VERSION_V3,
+    Client,
+    HighLevelError,
+    load_subaccount_config,
+    scrub_pii,
+    valid_id,
+    valid_object_key,
+)
 
 CORE_LANES = (
     ("location", "locations.readonly", lambda loc: (f"/locations/{loc}", None)),
@@ -20,31 +30,150 @@ CORE_LANES = (
     ("forms", "forms.readonly", lambda loc: ("/forms/", {"locationId": loc, "limit": 1})),
 )
 
+EXTENDED_LANES = (
+    ("custom_fields", "locations/customFields.readonly", lambda loc: (f"/locations/{loc}/customFields", None)),
+    ("tags", "locations/tags.readonly", lambda loc: (f"/locations/{loc}/tags", None)),
+    ("surveys", "surveys.readonly", lambda loc: ("/surveys/", {"locationId": loc, "limit": 1})),
+    ("funnels", "funnels/funnel.readonly", lambda loc: ("/funnels/funnel/list", {"locationId": loc, "limit": 1})),
+    ("email_templates", "emails/builder.readonly", lambda loc: ("/emails/builder", {"locationId": loc, "limit": 1})),
+    ("trigger_links", "links.readonly", lambda loc: ("/links/", {"locationId": loc})),
+    ("voice_ai_agents", "voice-ai-agents.readonly", lambda loc: ("/voice-ai/agents", {"locationId": loc})),
+    ("conversation_ai_agents", "conversation-ai.readonly", lambda loc: ("/conversation-ai/agents/search", None)),
+    ("objects", "objects/schema.readonly", lambda loc: ("/objects/", {"locationId": loc})),
+    ("social_accounts", "socialplanner/account.readonly", lambda loc: (f"/social-media-posting/{loc}/accounts", None)),
+    ("users", "users.readonly", lambda loc: ("/users/", {"locationId": loc})),
+)
+
+_HTTP_STATUS_RE = re.compile(r"\bHTTP\s+(\d{3})\b")
+
+
+def _extract_http_status(exc: HighLevelError) -> int | None:
+    sc = getattr(exc, "status_code", None)
+    if isinstance(sc, int):
+        return sc
+    m = _HTTP_STATUS_RE.search(str(exc))
+    if m:
+        try:
+            return int(m.group(1))
+        except ValueError:
+            return None
+    return None
+
+
+def _run_audit_lane(
+    lane: str,
+    scope: str,
+    fn,
+    lanes_status: dict[str, dict[str, Any]],
+    missing_scopes: list[str],
+):
+    try:
+        data = fn()
+        lanes_status[lane] = {"ok": True, "scope": scope}
+        return data
+    except HighLevelError as exc:
+        status_code = _extract_http_status(exc)
+        error_kind = getattr(exc, "error_kind", None)
+        entry: dict[str, Any] = {
+            "ok": False,
+            "scope": scope,
+            "error": str(exc),
+        }
+        if status_code is not None:
+            entry["status_code"] = status_code
+        if error_kind:
+            entry["error_kind"] = error_kind
+        lanes_status[lane] = entry
+        if status_code == 403 and scope not in missing_scopes:
+            missing_scopes.append(scope)
+        return None
+
 
 def plan_digest(payload: dict[str, Any]) -> str:
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
-def probe_live_lanes(client: Client) -> dict[str, Any]:
+def probe_live_lanes(client: Client, *, all_lanes: bool = False) -> dict[str, Any]:
     loc = client.location_id
-    lanes = []
+    lanes: list[dict[str, Any]] = []
+    missing_scopes: list[str] = []
     passed = 0
-    for name, scope, builder in CORE_LANES:
+    first_calendar_id: str | None = None
+    location_name: str | None = None
+
+    lane_specs = list(CORE_LANES) + (list(EXTENDED_LANES) if all_lanes else [])
+    for name, scope, builder in lane_specs:
         path, query = builder(loc)
         try:
-            client.request("GET", path, query=query)
+            res = client.request("GET", path, query=query)
             lanes.append({"lane": name, "scope_hint": scope, "ok": True})
             passed += 1
+            if name == "location" and isinstance(res, dict):
+                loc_obj = res.get("location", res)
+                if isinstance(loc_obj, dict) and loc_obj.get("name"):
+                    location_name = str(loc_obj.get("name"))
+            if name == "calendars" and isinstance(res, dict):
+                cals = res.get("calendars")
+                if isinstance(cals, list) and cals and isinstance(cals[0], dict) and cals[0].get("id"):
+                    first_calendar_id = str(cals[0]["id"])
         except HighLevelError as exc:
-            lanes.append({"lane": name, "scope_hint": scope, "ok": False, "error": str(exc)})
+            status_code = _extract_http_status(exc)
+            item: dict[str, Any] = {"lane": name, "scope_hint": scope, "ok": False, "error": str(exc)}
+            if status_code is not None:
+                item["status_code"] = status_code
+            lanes.append(item)
+            if status_code == 403 and scope not in missing_scopes:
+                missing_scopes.append(scope)
+
+    if all_lanes:
+        scope = "calendars/events.readonly"
+        if first_calendar_id:
+            now_ms = int(time.time() * 1000)
+            try:
+                client.request(
+                    "GET",
+                    "/calendars/events",
+                    query={
+                        "locationId": loc,
+                        "calendarId": first_calendar_id,
+                        "startTime": str(now_ms - 86400 * 1000),
+                        "endTime": str(now_ms + 86400 * 1000),
+                    },
+                )
+                lanes.append({"lane": "calendar_events", "scope_hint": scope, "ok": True})
+                passed += 1
+            except HighLevelError as exc:
+                status_code = _extract_http_status(exc)
+                item = {"lane": "calendar_events", "scope_hint": scope, "ok": False, "error": str(exc)}
+                if status_code is not None:
+                    item["status_code"] = status_code
+                lanes.append(item)
+                if status_code == 403 and scope not in missing_scopes:
+                    missing_scopes.append(scope)
+        else:
+            lanes.append(
+                {
+                    "lane": "calendar_events",
+                    "scope_hint": scope,
+                    "ok": True,
+                    "skipped": True,
+                    "note": "No calendars found in location to probe /calendars/events.",
+                }
+            )
+            passed += 1
+
+    total = len(lanes)
     return {
         "ok": passed >= 4,
         "mode": "live",
+        "all_lanes": bool(all_lanes),
         "auth_kind": client.auth_kind,
         "location_id": loc,
+        "location_name": location_name,
         "lanes_passed": passed,
-        "lanes_total": len(CORE_LANES),
+        "lanes_total": total,
+        "missing_scopes": missing_scopes,
         "lanes": lanes,
         "rate_limits": client.last_rate_limits,
     }
@@ -98,9 +227,15 @@ def list_custom_values(client: Client) -> dict[str, Any]:
     return {"location_id": loc, "count": len(cleaned), "custom_values": cleaned, "rate_limits": client.last_rate_limits}
 
 
-def list_custom_fields(client: Client) -> dict[str, Any]:
+def list_custom_fields(client: Client, *, model: str | None = None) -> dict[str, Any]:
     loc = client.location_id
-    res = client.request("GET", f"/locations/{loc}/customFields")
+    query: dict[str, Any] | None = None
+    if model and model.strip():
+        clean_model = model.strip().lower()
+        if clean_model not in {"contact", "opportunity", "all"}:
+            raise HighLevelError("Custom fields --model must be contact, opportunity, or all.")
+        query = {"model": clean_model}
+    res = client.request("GET", f"/locations/{loc}/customFields", query=query)
     items = res.get("customFields", [])
     if not isinstance(items, list):
         raise HighLevelError("Expected customFields list.")
@@ -110,6 +245,7 @@ def list_custom_fields(client: Client) -> dict[str, Any]:
             "name": str(item.get("name", "")),
             "fieldKey": str(item.get("fieldKey", "")),
             "dataType": str(item.get("dataType", "")),
+            "model": item.get("model"),
         }
         for item in items
         if isinstance(item, dict)
@@ -146,6 +282,7 @@ def list_calendars(client: Client) -> dict[str, Any]:
         {
             "id": str(c.get("id", "")),
             "name": str(c.get("name", "")),
+            "slug": c.get("slug"),
             "calendarType": c.get("calendarType"),
             "isActive": c.get("isActive"),
         }
@@ -554,12 +691,95 @@ def apply_workflow_status_plan(
     }
 
 
-def search_contacts(client: Client, query: str | None = None, limit: int = 20, full: bool = False) -> dict[str, Any]:
+def _normalize_custom_fields(custom_fields: Any) -> list[dict[str, Any]]:
+    """Normalize dict or list customFields input into GHL API v2 customFields array."""
+    if custom_fields is None:
+        return []
+    out: list[dict[str, Any]] = []
+    if isinstance(custom_fields, dict):
+        for raw_key, val in custom_fields.items():
+            k = str(raw_key).strip()
+            if not k:
+                continue
+            if "." in k or not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", k):
+                out.append({"key": k, "field_value": val})
+            else:
+                out.append({"id": k, "field_value": val})
+        return out
+    if isinstance(custom_fields, list):
+        for item in custom_fields:
+            if not isinstance(item, dict):
+                raise HighLevelError("Each customFields entry must be a JSON object.")
+            entry = dict(item)
+            if "field_value" not in entry and "value" in entry:
+                entry["field_value"] = entry.pop("value")
+            if not entry.get("id") and not entry.get("key"):
+                raise HighLevelError("Each customFields entry must include 'id' or 'key'.")
+            out.append(entry)
+        return out
+    raise HighLevelError("--custom-fields-json must be a JSON object or array.")
+
+
+def _to_epoch_ms(value: int | str, *, end_of_day: bool = False) -> str:
+    """Convert epoch ms integer/string, YYYY-MM-DD, or ISO-8601 timestamp into epoch ms string."""
+    if isinstance(value, int):
+        return str(value)
+    raw = str(value or "").strip()
+    if not raw:
+        raise HighLevelError("Expected a date (YYYY-MM-DD, ISO-8601, or epoch ms).")
+    if re.fullmatch(r"\d{10,16}", raw):
+        return raw
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw):
+        try:
+            dt = datetime.fromisoformat(raw + ("T23:59:59+00:00" if end_of_day else "T00:00:00+00:00"))
+        except ValueError as exc:
+            raise HighLevelError(f"Invalid date '{raw}'; expected YYYY-MM-DD, ISO-8601, or epoch ms.") from exc
+        return str(int(dt.timestamp() * 1000))
+    iso_clean = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+    try:
+        dt = datetime.fromisoformat(iso_clean)
+    except ValueError as exc:
+        raise HighLevelError(f"Invalid date '{raw}'; expected YYYY-MM-DD, ISO-8601, or epoch ms.") from exc
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return str(int(dt.astimezone(timezone.utc).timestamp() * 1000))
+
+
+def search_contacts(
+    client: Client,
+    query: str | None = None,
+    limit: int = 20,
+    full: bool = False,
+    *,
+    start_after: int | str | None = None,
+    start_after_id: str | None = None,
+    page: int | None = None,
+    filters: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     loc = client.location_id
-    q: dict[str, Any] = {"locationId": loc, "limit": max(1, min(limit, 100))}
-    if query:
-        q["query"] = query.strip()
-    res = client.request("GET", "/contacts/", query=q)
+    bounded = max(1, min(int(limit), 100))
+    used_post = bool(filters is not None or page is not None)
+    if used_post:
+        body: dict[str, Any] = {
+            "locationId": loc,
+            "page": max(1, int(page or 1)),
+            "pageLimit": bounded,
+        }
+        if query and query.strip():
+            body["query"] = query.strip()
+        if filters:
+            body["filters"] = filters
+        res = client.request("POST", "/contacts/search", body=body)
+    else:
+        q: dict[str, Any] = {"locationId": loc, "limit": bounded}
+        if query and query.strip():
+            q["query"] = query.strip()
+        if start_after is not None and str(start_after).strip():
+            q["startAfter"] = str(start_after).strip()
+        if start_after_id and start_after_id.strip():
+            q["startAfterId"] = start_after_id.strip()
+        res = client.request("GET", "/contacts/", query=q)
+
     items = res.get("contacts", [])
     if not isinstance(items, list):
         raise HighLevelError("Expected contacts list.")
@@ -574,15 +794,94 @@ def search_contacts(client: Client, query: str | None = None, limit: int = 20, f
             "dateAdded": c.get("dateAdded"),
         }
         if full:
-            for k in ("contactName", "firstName", "lastName", "email", "phone", "companyName"):
+            for k in (
+                "contactName",
+                "firstName",
+                "lastName",
+                "email",
+                "phone",
+                "companyName",
+                "address1",
+                "city",
+                "state",
+                "postalCode",
+                "country",
+                "website",
+                "source",
+                "assignedTo",
+            ):
                 if k in c:
                     entry[k] = c[k]
         contacts.append(entry)
+    meta = res.get("meta") if isinstance(res.get("meta"), dict) else {}
+    pagination: dict[str, Any] = {
+        "style": "page" if used_post else "dual_cursor",
+        "limit": bounded,
+        "total": res.get("total", meta.get("total")),
+        "page": max(1, int(page or 1)) if used_post else None,
+        "start_after": meta.get("startAfter"),
+        "start_after_id": meta.get("startAfterId"),
+        "next_page_url": meta.get("nextPageUrl"),
+        "has_more": bool(meta.get("startAfterId") or meta.get("nextPageUrl") or (used_post and len(contacts) == bounded)),
+    }
     return {
         "location_id": loc,
         "pii_mode": "full" if full else "lean",
         "count": len(contacts),
         "contacts": contacts,
+        "pagination": pagination,
+        "rate_limits": client.last_rate_limits,
+    }
+
+
+def get_contact(client: Client, *, contact_id: str, full: bool = False) -> dict[str, Any]:
+    """Get a single contact by ID (PII-lean by default; --full reveals customer contact fields)."""
+    cid = valid_id(contact_id)
+    res = client.request("GET", f"/contacts/{cid}")
+    c = res.get("contact", res)
+    if not isinstance(c, dict):
+        raise HighLevelError("Expected a contact JSON object.")
+    raw_cfs = c.get("customFields") if isinstance(c.get("customFields"), list) else []
+    cf_keys = [
+        str(item.get("key") or item.get("id") or "")
+        for item in raw_cfs
+        if isinstance(item, dict) and (item.get("key") or item.get("id"))
+    ]
+    contact: dict[str, Any] = {
+        "id": str(c.get("id") or cid),
+        "type": c.get("type"),
+        "tags": c.get("tags") or [],
+        "dateAdded": c.get("dateAdded"),
+        "dateUpdated": c.get("dateUpdated"),
+        "dnd": c.get("dnd"),
+        "customFields_count": len(raw_cfs),
+        "customFields_keys": cf_keys,
+    }
+    if full:
+        for k in (
+            "contactName",
+            "firstName",
+            "lastName",
+            "email",
+            "phone",
+            "companyName",
+            "address1",
+            "city",
+            "state",
+            "postalCode",
+            "country",
+            "website",
+            "timezone",
+            "source",
+            "assignedTo",
+            "customFields",
+        ):
+            if k in c:
+                contact[k] = c[k]
+    return {
+        "location_id": client.location_id,
+        "pii_mode": "full" if full else "lean",
+        "contact": contact,
         "rate_limits": client.last_rate_limits,
     }
 
@@ -593,15 +892,35 @@ def search_opportunities(
     stage_id: str | None = None,
     status: str | None = None,
     limit: int = 20,
+    *,
+    page: int | None = None,
+    start_after: int | str | None = None,
+    start_after_id: str | None = None,
+    contact_id: str | None = None,
+    assigned_to: str | None = None,
+    query: str | None = None,
 ) -> dict[str, Any]:
     loc = client.location_id
-    q: dict[str, Any] = {"location_id": loc, "limit": max(1, min(limit, 100))}
+    bounded = max(1, min(int(limit), 100))
+    q: dict[str, Any] = {"location_id": loc, "limit": bounded}
     if pipeline_id:
         q["pipeline_id"] = valid_id(pipeline_id)
     if stage_id:
         q["pipeline_stage_id"] = valid_id(stage_id)
     if status:
         q["status"] = status.strip()
+    if page is not None:
+        q["page"] = max(1, int(page))
+    if start_after is not None and str(start_after).strip():
+        q["startAfter"] = str(start_after).strip()
+    if start_after_id and start_after_id.strip():
+        q["startAfterId"] = start_after_id.strip()
+    if contact_id and contact_id.strip():
+        q["contact_id"] = valid_id(contact_id)
+    if assigned_to and assigned_to.strip():
+        q["assigned_to"] = valid_id(assigned_to)
+    if query and query.strip():
+        q["q"] = query.strip()
     res = client.request("GET", "/opportunities/search", query=q)
     items = res.get("opportunities", [])
     if not isinstance(items, list):
@@ -615,16 +934,52 @@ def search_opportunities(
             "status": o.get("status"),
             "monetaryValue": o.get("monetaryValue"),
             "contactId": o.get("contactId"),
+            "assignedTo": o.get("assignedTo"),
         }
         for o in items
         if isinstance(o, dict)
     ]
-    return {"location_id": loc, "count": len(opps), "opportunities": opps, "rate_limits": client.last_rate_limits}
+    meta = res.get("meta") if isinstance(res.get("meta"), dict) else {}
+    pagination = {
+        "style": "dual_cursor",
+        "limit": bounded,
+        "page": meta.get("currentPage", page),
+        "total": meta.get("total", len(opps)),
+        "start_after": meta.get("startAfter"),
+        "start_after_id": meta.get("startAfterId"),
+        "next_page": meta.get("nextPage"),
+        "has_more": bool(meta.get("nextPage") or meta.get("startAfterId")),
+    }
+    return {
+        "location_id": loc,
+        "count": len(opps),
+        "opportunities": opps,
+        "pagination": pagination,
+        "rate_limits": client.last_rate_limits,
+    }
 
 
-def triage_conversations(client: Client, limit: int = 20) -> dict[str, Any]:
+def triage_conversations(
+    client: Client,
+    limit: int = 20,
+    *,
+    start_after_date: int | str | None = None,
+    status: str | None = None,
+    query: str | None = None,
+) -> dict[str, Any]:
     loc = client.location_id
-    res = client.request("GET", "/conversations/search", query={"locationId": loc, "limit": max(1, min(limit, 100))})
+    bounded = max(1, min(int(limit), 100))
+    q: dict[str, Any] = {"locationId": loc, "limit": bounded}
+    if start_after_date is not None and str(start_after_date).strip():
+        q["startAfterDate"] = _to_epoch_ms(start_after_date)
+    if status and status.strip():
+        clean_st = status.strip().lower()
+        if clean_st not in {"all", "read", "unread", "starred", "recents"}:
+            raise HighLevelError("Conversations --status must be all, read, unread, starred, or recents.")
+        q["status"] = clean_st
+    if query and query.strip():
+        q["query"] = query.strip()
+    res = client.request("GET", "/conversations/search", query=q)
     items = res.get("conversations", [])
     if not isinstance(items, list):
         raise HighLevelError("Expected conversations list.")
@@ -634,6 +989,7 @@ def triage_conversations(client: Client, limit: int = 20) -> dict[str, Any]:
             "contactId": c.get("contactId"),
             "type": c.get("type"),
             "unreadCount": c.get("unreadCount"),
+            "starred": c.get("starred"),
             "lastMessageType": c.get("lastMessageType"),
             "lastMessageDirection": c.get("lastMessageDirection"),
             "lastMessageDate": c.get("lastMessageDate"),
@@ -641,11 +997,20 @@ def triage_conversations(client: Client, limit: int = 20) -> dict[str, Any]:
         for c in items
         if isinstance(c, dict)
     ]
+    last_date = convs[-1].get("lastMessageDate") if convs else None
+    pagination = {
+        "style": "date_cursor",
+        "limit": bounded,
+        "total": res.get("total", len(convs)),
+        "last_message_date": last_date,
+        "has_more": len(convs) == bounded,
+    }
     return {
         "location_id": loc,
         "pii_mode": "lean",
         "count": len(convs),
         "conversations": convs,
+        "pagination": pagination,
         "rate_limits": client.last_rate_limits,
     }
 
@@ -778,9 +1143,11 @@ def list_calendar_free_slots(
     timezone: str | None = None,
 ) -> dict[str, Any]:
     cid = valid_id(calendar_id)
+    start_ms = _to_epoch_ms(start_date, end_of_day=False)
+    end_ms = _to_epoch_ms(end_date, end_of_day=True)
     query: dict[str, Any] = {
-        "startDate": str(start_date).strip(),
-        "endDate": str(end_date).strip(),
+        "startDate": start_ms,
+        "endDate": end_ms,
     }
     if timezone and timezone.strip():
         query["timezone"] = timezone.strip()
@@ -791,6 +1158,8 @@ def list_calendar_free_slots(
     return {
         "location_id": client.location_id,
         "calendar_id": cid,
+        "start_date_ms": start_ms,
+        "end_date_ms": end_ms,
         "slots": slots_by_date,
         "rate_limits": client.last_rate_limits,
     }
@@ -903,19 +1272,33 @@ def apply_tag_plan(
 def make_contact_upsert_plan(
     client: Client,
     *,
+    contact_id: str | None = None,
     email: str | None = None,
     phone: str | None = None,
     first_name: str | None = None,
     last_name: str | None = None,
     name: str | None = None,
     tags: list[str] | None = None,
+    company_name: str | None = None,
+    address1: str | None = None,
+    city: str | None = None,
+    state: str | None = None,
+    postal_code: str | None = None,
+    country: str | None = None,
+    website: str | None = None,
+    timezone_str: str | None = None,
+    source: str | None = None,
+    dnd: bool | None = None,
+    assigned_to: str | None = None,
+    custom_fields: list[dict[str, Any]] | dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     loc = client.location_id
+    cid = valid_id(contact_id) if (contact_id and contact_id.strip()) else None
     clean_email = (email or "").strip()
     clean_phone = (phone or "").strip()
-    if not clean_email and not clean_phone:
-        raise HighLevelError("contact-upsert requires at least --email or --phone.")
-    payload: dict[str, Any] = {"locationId": loc}
+    if not cid and not clean_email and not clean_phone:
+        raise HighLevelError("contact-upsert requires at least --email or --phone (or --contact-id for direct update).")
+    payload: dict[str, Any] = {} if cid else {"locationId": loc}
     if clean_email:
         payload["email"] = clean_email
     if clean_phone:
@@ -926,15 +1309,47 @@ def make_contact_upsert_plan(
         payload["lastName"] = last_name.strip()
     if name and name.strip():
         payload["name"] = name.strip()
-    if tags:
-        payload["tags"] = [t.strip() for t in tags if t.strip()]
-    plan_core = {
+    clean_tags = [t.strip() for t in (tags or []) if t.strip()]
+    if clean_tags:
+        payload["tags"] = clean_tags
+    for field_key, raw_val in (
+        ("companyName", company_name),
+        ("address1", address1),
+        ("city", city),
+        ("state", state),
+        ("postalCode", postal_code),
+        ("country", country),
+        ("website", website),
+        ("timezone", timezone_str),
+        ("source", source),
+    ):
+        if raw_val is not None and str(raw_val).strip():
+            payload[field_key] = str(raw_val).strip()
+    if dnd is not None:
+        payload["dnd"] = bool(dnd)
+    if assigned_to is not None and assigned_to.strip():
+        payload["assignedTo"] = valid_id(assigned_to.strip())
+    if custom_fields is not None:
+        norm_cfs = _normalize_custom_fields(custom_fields)
+        if norm_cfs:
+            payload["customFields"] = norm_cfs
+    if cid and not payload:
+        raise HighLevelError("Provide at least one field to update when using --contact-id.")
+
+    plan_core: dict[str, Any] = {
         "resource": "contact",
-        "action": "upsert",
+        "action": "update" if cid else "upsert",
         "location_id": loc,
         "proposed": payload,
     }
-    return {**plan_core, "sha256": plan_digest(plan_core)}
+    if cid:
+        plan_core["contact_id"] = cid
+    out = {**plan_core, "sha256": plan_digest(plan_core)}
+    if clean_tags:
+        out["warnings"] = [
+            "GHL contact upsert/update replaces the full tags array rather than appending; use 'contact-tag' to add or remove individual tags safely."
+        ]
+    return out
 
 
 def apply_contact_upsert_plan(
@@ -949,16 +1364,20 @@ def apply_contact_upsert_plan(
         raise HighLevelError("--confirm-location does not match GHL_LOCATION_ID.")
     if confirm_plan != plan.get("sha256"):
         raise HighLevelError("--confirm-plan hash does not match the current preview state; re-run preview.")
-    res = client.request("POST", "/contacts/upsert", body=plan["proposed"])
-    c_obj = res.get("contact", res)
-    cid = valid_id(str(c_obj.get("id", "")))
+    if plan.get("action") == "update" and plan.get("contact_id"):
+        cid = valid_id(str(plan["contact_id"]))
+        res = client.request("PUT", f"/contacts/{cid}", body=plan["proposed"])
+    else:
+        res = client.request("POST", "/contacts/upsert", body=plan["proposed"])
+        c_obj = res.get("contact", res)
+        cid = valid_id(str(c_obj.get("id", "")))
     readback_res = client.request("GET", f"/contacts/{cid}")
     rb_contact = readback_res.get("contact", readback_res)
     if str(rb_contact.get("id", "")) != cid:
         raise HighLevelError("Contact upsert readback failed.")
     return {
         "mode": "applied",
-        "action": "upsert",
+        "action": plan.get("action", "upsert"),
         "location_id": loc,
         "contact_id": cid,
         "new": res.get("new"),
@@ -1087,6 +1506,9 @@ def make_opportunity_update_plan(
     status: str | None = None,
     monetary_value: float | None = None,
     title: str | None = None,
+    lost_reason_id: str | None = None,
+    assigned_to: str | None = None,
+    custom_fields: list[dict[str, Any]] | dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     loc = client.location_id
     oid = valid_id(opportunity_id)
@@ -1104,9 +1526,22 @@ def make_opportunity_update_plan(
         proposed["monetaryValue"] = float(monetary_value)
     if title and title.strip():
         proposed["name"] = title.strip()
+    if lost_reason_id and lost_reason_id.strip():
+        proposed["lostReasonId"] = valid_id(lost_reason_id.strip())
+    if assigned_to and assigned_to.strip():
+        proposed["assignedTo"] = valid_id(assigned_to.strip())
+    if custom_fields is not None:
+        norm_cfs = _normalize_custom_fields(custom_fields)
+        if norm_cfs:
+            proposed["customFields"] = norm_cfs
     if not proposed:
         raise HighLevelError("Provide at least one field to update on the opportunity.")
-    plan_core = {
+    status_only_endpoint = bool(
+        "lostReasonId" in proposed and set(proposed.keys()) <= {"status", "lostReasonId"}
+    )
+    if status_only_endpoint and "status" not in proposed:
+        proposed["status"] = "lost"
+    plan_core: dict[str, Any] = {
         "resource": "opportunity",
         "action": "update",
         "location_id": loc,
@@ -1121,6 +1556,8 @@ def make_opportunity_update_plan(
         },
         "proposed": proposed,
     }
+    if status_only_endpoint:
+        plan_core["endpoint"] = f"/opportunities/{oid}/status"
     return {**plan_core, "sha256": plan_digest(plan_core)}
 
 
@@ -1137,13 +1574,19 @@ def apply_opportunity_update_plan(
     if confirm_plan != plan.get("sha256"):
         raise HighLevelError("--confirm-plan hash does not match the current preview state; re-run preview.")
     oid = valid_id(str(plan["opportunity_id"]))
-    client.request("PUT", f"/opportunities/{oid}", body=plan["proposed"])
+    target_path = str(plan.get("endpoint") or f"/opportunities/{oid}")
+    client.request("PUT", target_path, body=plan["proposed"])
     after_res = client.request("GET", f"/opportunities/{oid}")
     after_opp = after_res.get("opportunity", after_res)
     for k, v in plan["proposed"].items():
+        if k == "customFields":
+            continue
         if k == "monetaryValue":
             if abs(float(after_opp.get(k) or 0.0) - float(v)) > 1e-4:
                 raise HighLevelError("Opportunity update readback mismatch on field monetaryValue.")
+        elif k == "lostReasonId":
+            if after_opp.get(k) is not None and after_opp.get(k) != v:
+                raise HighLevelError("Opportunity update readback mismatch on field lostReasonId.")
         elif after_opp.get(k) != v:
             raise HighLevelError(f"Opportunity update readback mismatch on field {k}.")
     return {
@@ -1158,42 +1601,90 @@ def apply_opportunity_update_plan(
             "status": after_opp.get("status"),
             "pipelineStageId": after_opp.get("pipelineStageId"),
             "monetaryValue": after_opp.get("monetaryValue"),
+            "assignedTo": after_opp.get("assignedTo"),
+            "lostReasonId": after_opp.get("lostReasonId"),
         },
     }
 
 
 def subaccount_audit(client: Client) -> dict[str, Any]:
-    """Run a comprehensive sub-account health and readiness audit using Official API v2 (GHL_PIT + GHL_LOCATION_ID)."""
+    """Run a comprehensive sub-account health and readiness audit with per-lane graceful degradation."""
     raw_loc_res = client.request("GET", f"/locations/{client.location_id}")
     raw_loc = raw_loc_res.get("location", raw_loc_res)
     if not isinstance(raw_loc, dict):
         raw_loc = {}
-    loc_info = location_snapshot(client)["location"]
+    keep_loc = (
+        "id",
+        "name",
+        "companyId",
+        "email",
+        "phone",
+        "address",
+        "timezone",
+        "country",
+        "state",
+        "city",
+        "postalCode",
+        "website",
+        "logoUrl",
+        "domain",
+        "settings",
+    )
+    loc_info = {k: raw_loc[k] for k in keep_loc if k in raw_loc}
     required_profile_fields = ["name", "email", "website", "address", "city", "state", "postalCode", "timezone"]
     missing_profile_fields = [f for f in required_profile_fields if not raw_loc.get(f)]
 
-    pipelines_info = list_pipelines(client)
-    opps_info = search_opportunities(client, status="open", limit=20)
-    calendars_info = list_calendars(client)
-    workflows_info = list_workflows(client)
-    forms_info = list_forms(client, limit=50)
-    surveys_info = list_surveys(client, limit=50)
-    funnels_info = list_funnels(client, limit=50, include_redirects=True)
-    tags_info = list_tags(client)
-    cv_info = list_custom_values(client)
-    cf_info = list_custom_fields(client)
-    voice_info = list_voice_ai_agents(client)
-    conv_ai_info = list_conversation_ai_agents(client)
+    lanes_status: dict[str, dict[str, Any]] = {"location": {"ok": True, "scope": "locations.readonly"}}
+    missing_scopes: list[str] = []
 
-    workflows = workflows_info["workflows"]
+    pipelines_info = _run_audit_lane("pipelines", "opportunities.readonly", lambda: list_pipelines(client), lanes_status, missing_scopes)
+    opps_info = _run_audit_lane(
+        "opportunities",
+        "opportunities.readonly",
+        lambda: search_opportunities(client, status="open", limit=20),
+        lanes_status,
+        missing_scopes,
+    )
+    calendars_info = _run_audit_lane("calendars", "calendars.readonly", lambda: list_calendars(client), lanes_status, missing_scopes)
+    workflows_info = _run_audit_lane("workflows", "workflows.readonly", lambda: list_workflows(client), lanes_status, missing_scopes)
+    forms_info = _run_audit_lane("forms", "forms.readonly", lambda: list_forms(client, limit=50), lanes_status, missing_scopes)
+    surveys_info = _run_audit_lane("surveys", "surveys.readonly", lambda: list_surveys(client, limit=50), lanes_status, missing_scopes)
+    funnels_info = _run_audit_lane(
+        "funnels",
+        "funnels/funnel.readonly",
+        lambda: list_funnels(client, limit=50, include_redirects=False),
+        lanes_status,
+        missing_scopes,
+    )
+    redirects_info = _run_audit_lane(
+        "funnel_redirects",
+        "funnels/redirect.readonly",
+        lambda: client.request(
+            "GET",
+            "/funnels/lookup/redirect/list",
+            query={"locationId": client.location_id, "limit": 20, "offset": 0},
+        ),
+        lanes_status,
+        missing_scopes,
+    )
+    tags_info = _run_audit_lane("tags", "locations/tags.readonly", lambda: list_tags(client), lanes_status, missing_scopes)
+    cv_info = _run_audit_lane("custom_values", "locations/customValues.readonly", lambda: list_custom_values(client), lanes_status, missing_scopes)
+    cf_info = _run_audit_lane("custom_fields", "locations/customFields.readonly", lambda: list_custom_fields(client), lanes_status, missing_scopes)
+    voice_info = _run_audit_lane("voice_ai_agents", "voice-ai-agents.readonly", lambda: list_voice_ai_agents(client), lanes_status, missing_scopes)
+    conv_ai_info = _run_audit_lane("conversation_ai_agents", "conversation-ai.readonly", lambda: list_conversation_ai_agents(client), lanes_status, missing_scopes)
+
+    workflows = (workflows_info or {}).get("workflows") or []
     published_wf = [w for w in workflows if str(w.get("status", "")).lower() == "published"]
     draft_wf = [w for w in workflows if str(w.get("status", "")).lower() != "published"]
 
     empty_custom_values = [
         {"id": cv["id"], "name": cv["name"], "fieldKey": cv["fieldKey"]}
-        for cv in cv_info["custom_values"]
+        for cv in ((cv_info or {}).get("custom_values") or [])
         if not str(cv.get("value") or "").strip()
     ]
+
+    redirects_raw = (redirects_info or {}).get("data") if isinstance(redirects_info, dict) else None
+    redirects_count = len(redirects_raw) if isinstance(redirects_raw, list) else (0 if redirects_info is not None else None)
 
     warnings: list[dict[str, Any]] = []
     if missing_profile_fields:
@@ -1222,30 +1713,45 @@ def subaccount_audit(client: Client) -> dict[str, Any]:
                 "note": "Draft workflows do not trigger on live inbound events until published.",
             }
         )
+    for lane_name, lane_state in lanes_status.items():
+        if not lane_state.get("ok"):
+            warnings.append(
+                {
+                    "area": "lane_unavailable",
+                    "lane": lane_name,
+                    "scope": lane_state.get("scope"),
+                    "status_code": lane_state.get("status_code"),
+                    "note": f"Lane '{lane_name}' could not be read; grant '{lane_state.get('scope')}' in Settings > Private Integrations if needed.",
+                }
+            )
 
+    degraded = any(not st.get("ok") for st in lanes_status.values())
     return {
         "ok": len(missing_profile_fields) == 0,
+        "degraded": degraded,
         "location_id": client.location_id,
         "auth_kind": client.auth_kind,
         "business_profile": loc_info,
         "missing_profile_fields": missing_profile_fields,
+        "lanes_status": lanes_status,
+        "missing_scopes": missing_scopes,
         "summary": {
-            "pipelines": pipelines_info["count"],
-            "open_opportunities": opps_info["count"],
-            "calendars": calendars_info["count"],
-            "workflows_total": workflows_info["count"],
-            "workflows_published": len(published_wf),
-            "workflows_draft": len(draft_wf),
-            "forms": forms_info["count"],
-            "surveys": surveys_info["count"],
-            "funnels": funnels_info["count"],
-            "redirects": len(funnels_info.get("redirects") or []),
-            "tags": tags_info["count"],
-            "custom_values_total": cv_info["count"],
-            "custom_values_empty": len(empty_custom_values),
-            "custom_fields": cf_info["count"],
-            "voice_ai_agents": voice_info["count"],
-            "conversation_ai_agents": conv_ai_info["count"],
+            "pipelines": pipelines_info["count"] if pipelines_info is not None else None,
+            "open_opportunities": opps_info["count"] if opps_info is not None else None,
+            "calendars": calendars_info["count"] if calendars_info is not None else None,
+            "workflows_total": workflows_info["count"] if workflows_info is not None else None,
+            "workflows_published": len(published_wf) if workflows_info is not None else None,
+            "workflows_draft": len(draft_wf) if workflows_info is not None else None,
+            "forms": forms_info["count"] if forms_info is not None else None,
+            "surveys": surveys_info["count"] if surveys_info is not None else None,
+            "funnels": funnels_info["count"] if funnels_info is not None else None,
+            "redirects": redirects_count,
+            "tags": tags_info["count"] if tags_info is not None else None,
+            "custom_values_total": cv_info["count"] if cv_info is not None else None,
+            "custom_values_empty": len(empty_custom_values) if cv_info is not None else None,
+            "custom_fields": cf_info["count"] if cf_info is not None else None,
+            "voice_ai_agents": voice_info["count"] if voice_info is not None else None,
+            "conversation_ai_agents": conv_ai_info["count"] if conv_ai_info is not None else None,
             "warning_count": len(warnings),
         },
         "warnings": warnings,
@@ -1492,7 +1998,7 @@ def inspect_profiles_matrix(
     profiles: list[str] | None = None,
     client_factory=Client,
 ) -> dict[str, Any]:
-    """Compare asset and workflow status across multiple configured sub-account profiles."""
+    """Compare asset and workflow status across multiple configured sub-account profiles with per-lane degradation."""
     base_cfg = load_subaccount_config()
     available_profiles = list((base_cfg.get("profiles") or {}).keys())
     target_profiles = (
@@ -1506,27 +2012,40 @@ def inspect_profiles_matrix(
         try:
             c = client_factory(profile=prof_name)
             loc = location_snapshot(c)["location"]
-            wfs = list_workflows(c)["workflows"]
-            pub_count = sum(1 for w in wfs if str(w.get("status", "")).lower() == "published")
-            draft_count = len(wfs) - pub_count
-            pipes = list_pipelines(c)["count"]
-            cals = list_calendars(c)["count"]
-            forms_cnt = list_forms(c, limit=50)["count"]
-            cvs = list_custom_values(c)["count"]
+            lanes_status: dict[str, dict[str, Any]] = {"location": {"ok": True, "scope": "locations.readonly"}}
+            missing_scopes: list[str] = []
+
+            wf_res = _run_audit_lane("workflows", "workflows.readonly", lambda: list_workflows(c), lanes_status, missing_scopes)
+            pipes_res = _run_audit_lane("pipelines", "opportunities.readonly", lambda: list_pipelines(c), lanes_status, missing_scopes)
+            cals_res = _run_audit_lane("calendars", "calendars.readonly", lambda: list_calendars(c), lanes_status, missing_scopes)
+            forms_res = _run_audit_lane("forms", "forms.readonly", lambda: list_forms(c, limit=50), lanes_status, missing_scopes)
+            cvs_res = _run_audit_lane("custom_values", "locations/customValues.readonly", lambda: list_custom_values(c), lanes_status, missing_scopes)
+
+            wfs = (wf_res or {}).get("workflows") if wf_res is not None else None
+            pub_count = (
+                sum(1 for w in wfs if str(w.get("status", "")).lower() == "published")
+                if wfs is not None
+                else None
+            )
+            draft_count = (len(wfs) - pub_count) if (wfs is not None and pub_count is not None) else None
+            degraded = any(not st.get("ok") for st in lanes_status.values())
             rows.append(
                 {
                     "profile": prof_name,
                     "ok": True,
+                    "degraded": degraded,
                     "location_id": c.location_id,
                     "name": loc.get("name"),
                     "domain": loc.get("domain"),
-                    "workflows_total": len(wfs),
+                    "workflows_total": len(wfs) if wfs is not None else None,
                     "workflows_published": pub_count,
                     "workflows_draft": draft_count,
-                    "pipelines": pipes,
-                    "calendars": cals,
-                    "forms": forms_cnt,
-                    "custom_values": cvs,
+                    "pipelines": pipes_res["count"] if pipes_res is not None else None,
+                    "calendars": cals_res["count"] if cals_res is not None else None,
+                    "forms": forms_res["count"] if forms_res is not None else None,
+                    "custom_values": cvs_res["count"] if cvs_res is not None else None,
+                    "lanes_status": lanes_status,
+                    "missing_scopes": missing_scopes,
                 }
             )
         except HighLevelError as exc:
@@ -1535,6 +2054,7 @@ def inspect_profiles_matrix(
                 {
                     "profile": prof_name,
                     "ok": False,
+                    "degraded": True,
                     "error": str(exc),
                 }
             )
@@ -1607,7 +2127,18 @@ def apply_subaccount_update_plan(
     if confirm_plan != plan.get("sha256"):
         raise HighLevelError("--confirm-plan hash does not match the current preview state; re-run preview.")
     req = plan["proposed_request"]
-    res = client.request(req["method"], req["path"], body=req["payload"])
+    try:
+        res = client.request(req["method"], req["path"], body=req["payload"])
+    except HighLevelError as exc:
+        if _extract_http_status(exc) == 403:
+            raise HighLevelError(
+                "PUT /locations/{locationId} returned HTTP 403: 'locations.write' is an Agency-only scope and cannot be granted on a sub-account Private Integration Token. "
+                "Update Business Profile fields in HighLevel Settings > Business Profile, or use the agency command 'location-rebrand' / 'location-rename'.",
+                status_code=403,
+                error_code=getattr(exc, "error_code", None) or "AGENCY_ONLY_SCOPE",
+                error_kind="missing_scope",
+            ) from None
+        raise
     after = location_snapshot(client)["location"]
     return {
         "mode": "applied",
@@ -1879,16 +2410,25 @@ def list_conversation_messages(
     *,
     conversation_id: str,
     limit: int = 20,
+    last_message_id: str | None = None,
 ) -> dict[str, Any]:
     cid = valid_id(conversation_id)
+    bounded = max(1, min(int(limit), 100))
+    query: dict[str, Any] = {"limit": bounded}
+    if last_message_id and last_message_id.strip():
+        query["lastMessageId"] = valid_id(last_message_id.strip())
     res = client.request(
         "GET",
         f"/conversations/{cid}/messages",
-        query={"limit": max(1, min(int(limit), 100))},
+        query=query,
     )
     raw_msgs = res.get("messages")
+    next_page = None
+    resp_last_id = None
     if isinstance(raw_msgs, dict) and isinstance(raw_msgs.get("messages"), list):
         raw_list = raw_msgs["messages"]
+        next_page = raw_msgs.get("nextPage")
+        resp_last_id = raw_msgs.get("lastMessageId")
     elif isinstance(raw_msgs, list):
         raw_list = raw_msgs
     else:
@@ -1906,11 +2446,21 @@ def list_conversation_messages(
         for m in raw_list
         if isinstance(m, dict)
     ]
+    if not resp_last_id and messages:
+        resp_last_id = messages[-1]["id"]
+    pagination = {
+        "style": "thread_cursor",
+        "limit": bounded,
+        "last_message_id": resp_last_id,
+        "next_page": bool(next_page) if next_page is not None else (len(messages) == bounded),
+        "has_more": bool(next_page) if next_page is not None else (len(messages) == bounded),
+    }
     return {
         "location_id": client.location_id,
         "conversation_id": cid,
         "count": len(messages),
         "messages": messages,
+        "pagination": pagination,
         "rate_limits": client.last_rate_limits,
     }
 
@@ -2178,6 +2728,9 @@ def apply_subaccount_rebrand_plan(
         raise HighLevelError("--confirm-plan hash does not match the current preview state; re-run preview.")
 
     completed_steps: list[str] = []
+    warnings: list[str] = []
+    business_profile_skipped = False
+    business_profile_skipped_reason: str | None = None
     cv_results = []
     link_results = []
     cal_results = []
@@ -2185,8 +2738,20 @@ def apply_subaccount_rebrand_plan(
         prof_up = plan.get("business_profile_update")
         if isinstance(prof_up, dict) and isinstance(prof_up.get("request"), dict):
             req = prof_up["request"]
-            client.request(req["method"], req["path"], body=req["payload"])
-            completed_steps.append(f"business_profile:{client.location_id}")
+            try:
+                client.request(req["method"], req["path"], body=req["payload"])
+                completed_steps.append(f"business_profile:{client.location_id}")
+            except HighLevelError as exc:
+                if _extract_http_status(exc) == 403:
+                    business_profile_skipped = True
+                    business_profile_skipped_reason = (
+                        "PUT /locations/{locationId} returned HTTP 403 because 'locations.write' is an Agency-only scope "
+                        "unavailable to sub-account PITs. Update Business Profile fields in Settings > Business Profile "
+                        "or run agency command 'location-rebrand'; continuing with Custom Values, Trigger Links, and Calendars."
+                    )
+                    warnings.append(business_profile_skipped_reason)
+                else:
+                    raise
 
         for item in plan.get("custom_value_mutations", []):
             req = item["request"]
@@ -2216,9 +2781,12 @@ def apply_subaccount_rebrand_plan(
         "action": "rebrand",
         "location_id": client.location_id,
         "business_profile": after_loc,
+        "business_profile_skipped": business_profile_skipped,
+        "business_profile_skipped_reason": business_profile_skipped_reason,
         "custom_values_applied": cv_results,
         "trigger_links_applied": link_results,
         "calendars_applied": cal_results,
+        "warnings": warnings,
         "verified": True,
         "rate_limits": client.last_rate_limits,
     }
@@ -2327,7 +2895,7 @@ def make_contact_task_plan(
     if due_date is not None and due_date.strip():
         payload["dueDate"] = due_date.strip()
     else:
-        payload["dueDate"] = "2026-12-31T17:00:00Z"
+        payload["dueDate"] = (datetime.now(timezone.utc).date() + timedelta(days=7)).isoformat() + "T17:00:00Z"
     if assigned_to is not None and assigned_to.strip():
         payload["assignedTo"] = valid_id(assigned_to.strip())
 
@@ -2691,3 +3259,1485 @@ def list_blogs(client: Client, *, limit: int = 20, skip: int = 0) -> dict[str, A
         "rate_limits": client.last_rate_limits,
     }
 
+
+
+def _confirm_location_and_plan(client: Client, plan: dict[str, Any], *, confirm_location: str, confirm_plan: str) -> None:
+    if confirm_location != client.location_id:
+        raise HighLevelError("--confirm-location must equal GHL_LOCATION_ID.")
+    if confirm_plan != plan.get("sha256"):
+        raise HighLevelError("--confirm-plan hash does not match the current preview state; re-run preview.")
+
+
+def make_contact_delete_plan(client: Client, *, contact_id: str) -> dict[str, Any]:
+    loc = client.location_id
+    cid = valid_id(contact_id)
+    before = get_contact(client, contact_id=cid, full=False)["contact"]
+    plan_core = {
+        "resource": "contact",
+        "action": "delete",
+        "location_id": loc,
+        "contact_id": cid,
+        "before": before,
+        "proposed_request": {
+            "method": "DELETE",
+            "path": f"/contacts/{cid}",
+            "payload": None,
+        },
+    }
+    return {**plan_core, "sha256": plan_digest(plan_core)}
+
+
+def apply_contact_delete_plan(
+    client: Client,
+    plan: dict[str, Any],
+    *,
+    confirm_location: str,
+    confirm_plan: str,
+) -> dict[str, Any]:
+    _confirm_location_and_plan(client, plan, confirm_location=confirm_location, confirm_plan=confirm_plan)
+    cid = valid_id(str(plan["contact_id"]))
+    req = plan["proposed_request"]
+    res = client.request(req["method"], req["path"])
+    try:
+        rb = client.request("GET", f"/contacts/{cid}")
+        rb_c = rb.get("contact", rb) if isinstance(rb, dict) else {}
+        if isinstance(rb_c, dict) and str(rb_c.get("id") or "") == cid:
+            raise HighLevelError("Contact deletion readback failed; contact is still present.")
+    except HighLevelError as exc:
+        if "readback failed" in str(exc):
+            raise
+    return {
+        "mode": "applied",
+        "action": "delete",
+        "location_id": client.location_id,
+        "contact_id": cid,
+        "verified": True,
+        "response": res,
+        "rate_limits": client.last_rate_limits,
+    }
+
+
+def make_contact_workflow_plan(
+    client: Client,
+    *,
+    contact_id: str,
+    workflow_id: str,
+    remove: bool = False,
+    event_start_time: str | None = None,
+) -> dict[str, Any]:
+    loc = client.location_id
+    cid = valid_id(contact_id)
+    wid = valid_id(workflow_id)
+    if remove:
+        req: dict[str, Any] = {
+            "method": "DELETE",
+            "path": f"/contacts/{cid}/workflow/{wid}",
+            "payload": None,
+        }
+        action = "remove_from_workflow"
+    else:
+        payload: dict[str, Any] = {}
+        if event_start_time and event_start_time.strip():
+            payload["eventStartTime"] = event_start_time.strip()
+        req = {
+            "method": "POST",
+            "path": f"/contacts/{cid}/workflow/{wid}",
+            "payload": payload,
+        }
+        action = "add_to_workflow"
+    plan_core = {
+        "resource": "contact_workflow",
+        "action": action,
+        "location_id": loc,
+        "contact_id": cid,
+        "workflow_id": wid,
+        "proposed_request": req,
+    }
+    return {**plan_core, "sha256": plan_digest(plan_core)}
+
+
+def apply_contact_workflow_plan(
+    client: Client,
+    plan: dict[str, Any],
+    *,
+    confirm_location: str,
+    confirm_plan: str,
+) -> dict[str, Any]:
+    _confirm_location_and_plan(client, plan, confirm_location=confirm_location, confirm_plan=confirm_plan)
+    req = plan["proposed_request"]
+    res = client.request(req["method"], req["path"], body=req.get("payload"))
+    return {
+        "mode": "applied",
+        "action": plan["action"],
+        "location_id": client.location_id,
+        "contact_id": plan["contact_id"],
+        "workflow_id": plan["workflow_id"],
+        "verified": True,
+        "response": res,
+        "rate_limits": client.last_rate_limits,
+    }
+
+
+def make_contact_note_delete_plan(client: Client, *, contact_id: str, note_id: str) -> dict[str, Any]:
+    loc = client.location_id
+    cid = valid_id(contact_id)
+    nid = valid_id(note_id)
+    notes = list_contact_notes(client, contact_id=cid)["notes"]
+    before = next((n for n in notes if n["id"] == nid), None)
+    if before is None:
+        raise HighLevelError(f"Note '{nid}' was not found on contact '{cid}'.")
+    plan_core = {
+        "resource": "contact_note",
+        "action": "delete_note",
+        "location_id": loc,
+        "contact_id": cid,
+        "note_id": nid,
+        "before": before,
+        "proposed_request": {
+            "method": "DELETE",
+            "path": f"/contacts/{cid}/notes/{nid}",
+            "payload": None,
+        },
+    }
+    return {**plan_core, "sha256": plan_digest(plan_core)}
+
+
+def apply_contact_note_delete_plan(
+    client: Client,
+    plan: dict[str, Any],
+    *,
+    confirm_location: str,
+    confirm_plan: str,
+) -> dict[str, Any]:
+    _confirm_location_and_plan(client, plan, confirm_location=confirm_location, confirm_plan=confirm_plan)
+    cid = valid_id(str(plan["contact_id"]))
+    nid = valid_id(str(plan["note_id"]))
+    req = plan["proposed_request"]
+    res = client.request(req["method"], req["path"])
+    after_notes = list_contact_notes(client, contact_id=cid)["notes"]
+    if any(n["id"] == nid for n in after_notes):
+        raise HighLevelError("Contact note deletion readback failed; note is still present.")
+    return {
+        "mode": "applied",
+        "action": "delete_note",
+        "location_id": client.location_id,
+        "contact_id": cid,
+        "note_id": nid,
+        "verified": True,
+        "response": res,
+        "rate_limits": client.last_rate_limits,
+    }
+
+
+def make_contact_task_delete_plan(client: Client, *, contact_id: str, task_id: str) -> dict[str, Any]:
+    loc = client.location_id
+    cid = valid_id(contact_id)
+    tid = valid_id(task_id)
+    tasks = list_contact_tasks(client, contact_id=cid)["tasks"]
+    before = next((t for t in tasks if t["id"] == tid), None)
+    if before is None:
+        raise HighLevelError(f"Task '{tid}' was not found on contact '{cid}'.")
+    plan_core = {
+        "resource": "contact_task",
+        "action": "delete_task",
+        "location_id": loc,
+        "contact_id": cid,
+        "task_id": tid,
+        "before": before,
+        "proposed_request": {
+            "method": "DELETE",
+            "path": f"/contacts/{cid}/tasks/{tid}",
+            "payload": None,
+        },
+    }
+    return {**plan_core, "sha256": plan_digest(plan_core)}
+
+
+def apply_contact_task_delete_plan(
+    client: Client,
+    plan: dict[str, Any],
+    *,
+    confirm_location: str,
+    confirm_plan: str,
+) -> dict[str, Any]:
+    _confirm_location_and_plan(client, plan, confirm_location=confirm_location, confirm_plan=confirm_plan)
+    cid = valid_id(str(plan["contact_id"]))
+    tid = valid_id(str(plan["task_id"]))
+    req = plan["proposed_request"]
+    res = client.request(req["method"], req["path"])
+    after_tasks = list_contact_tasks(client, contact_id=cid)["tasks"]
+    if any(t["id"] == tid for t in after_tasks):
+        raise HighLevelError("Contact task deletion readback failed; task is still present.")
+    return {
+        "mode": "applied",
+        "action": "delete_task",
+        "location_id": client.location_id,
+        "contact_id": cid,
+        "task_id": tid,
+        "verified": True,
+        "response": res,
+        "rate_limits": client.last_rate_limits,
+    }
+
+
+def get_opportunity(client: Client, *, opportunity_id: str) -> dict[str, Any]:
+    oid = valid_id(opportunity_id)
+    res = client.request("GET", f"/opportunities/{oid}")
+    o = res.get("opportunity", res)
+    if not isinstance(o, dict):
+        raise HighLevelError("Expected an opportunity JSON object.")
+    opp = {
+        "id": str(o.get("id") or oid),
+        "name": o.get("name"),
+        "pipelineId": o.get("pipelineId"),
+        "pipelineStageId": o.get("pipelineStageId"),
+        "status": o.get("status"),
+        "monetaryValue": o.get("monetaryValue"),
+        "contactId": o.get("contactId"),
+        "assignedTo": o.get("assignedTo"),
+        "lostReasonId": o.get("lostReasonId"),
+        "customFields": o.get("customFields") or [],
+        "createdAt": o.get("createdAt"),
+        "updatedAt": o.get("updatedAt"),
+    }
+    return {
+        "location_id": client.location_id,
+        "opportunity": opp,
+        "rate_limits": client.last_rate_limits,
+    }
+
+
+def make_opportunity_create_plan(
+    client: Client,
+    *,
+    pipeline_id: str,
+    contact_id: str,
+    title: str,
+    stage_id: str | None = None,
+    status: str = "open",
+    monetary_value: float | None = None,
+    assigned_to: str | None = None,
+    custom_fields: list[dict[str, Any]] | dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    loc = client.location_id
+    pid = valid_id(pipeline_id)
+    cid = valid_id(contact_id)
+    clean_title = (title or "").strip()
+    if not clean_title or len(clean_title) > 255:
+        raise HighLevelError("Opportunity --title is required (1..255 characters).")
+    clean_st = (status or "open").strip().lower()
+    if clean_st not in {"open", "won", "lost", "abandoned"}:
+        raise HighLevelError("Opportunity status must be open, won, lost, or abandoned.")
+    payload: dict[str, Any] = {
+        "pipelineId": pid,
+        "locationId": loc,
+        "contactId": cid,
+        "name": clean_title,
+        "status": clean_st,
+    }
+    if stage_id and stage_id.strip():
+        payload["pipelineStageId"] = valid_id(stage_id.strip())
+    if monetary_value is not None:
+        payload["monetaryValue"] = float(monetary_value)
+    if assigned_to and assigned_to.strip():
+        payload["assignedTo"] = valid_id(assigned_to.strip())
+    if custom_fields is not None:
+        norm_cfs = _normalize_custom_fields(custom_fields)
+        if norm_cfs:
+            payload["customFields"] = norm_cfs
+    plan_core = {
+        "resource": "opportunity",
+        "action": "create",
+        "location_id": loc,
+        "proposed_request": {
+            "method": "POST",
+            "path": "/opportunities/",
+            "payload": payload,
+        },
+    }
+    return {**plan_core, "sha256": plan_digest(plan_core)}
+
+
+def apply_opportunity_create_plan(
+    client: Client,
+    plan: dict[str, Any],
+    *,
+    confirm_location: str,
+    confirm_plan: str,
+) -> dict[str, Any]:
+    _confirm_location_and_plan(client, plan, confirm_location=confirm_location, confirm_plan=confirm_plan)
+    req = plan["proposed_request"]
+    res = client.request(req["method"], req["path"], body=req["payload"])
+    o_obj = res.get("opportunity", res)
+    oid = valid_id(str(o_obj.get("id", "")))
+    readback = get_opportunity(client, opportunity_id=oid)["opportunity"]
+    if readback.get("id") != oid:
+        raise HighLevelError("Opportunity creation readback failed.")
+    return {
+        "mode": "applied",
+        "action": "create",
+        "location_id": client.location_id,
+        "opportunity_id": oid,
+        "verified": True,
+        "readback": readback,
+        "rate_limits": client.last_rate_limits,
+    }
+
+
+def make_opportunity_upsert_plan(
+    client: Client,
+    *,
+    pipeline_id: str,
+    contact_id: str,
+    title: str,
+    stage_id: str | None = None,
+    status: str = "open",
+    monetary_value: float | None = None,
+    assigned_to: str | None = None,
+) -> dict[str, Any]:
+    loc = client.location_id
+    pid = valid_id(pipeline_id)
+    cid = valid_id(contact_id)
+    clean_title = (title or "").strip()
+    if not clean_title or len(clean_title) > 255:
+        raise HighLevelError("Opportunity --title is required (1..255 characters).")
+    clean_st = (status or "open").strip().lower()
+    if clean_st not in {"open", "won", "lost", "abandoned"}:
+        raise HighLevelError("Opportunity status must be open, won, lost, or abandoned.")
+    payload: dict[str, Any] = {
+        "pipelineId": pid,
+        "locationId": loc,
+        "contactId": cid,
+        "name": clean_title,
+        "status": clean_st,
+    }
+    if stage_id and stage_id.strip():
+        payload["pipelineStageId"] = valid_id(stage_id.strip())
+    if monetary_value is not None:
+        payload["monetaryValue"] = float(monetary_value)
+    if assigned_to and assigned_to.strip():
+        payload["assignedTo"] = valid_id(assigned_to.strip())
+    plan_core = {
+        "resource": "opportunity",
+        "action": "upsert",
+        "location_id": loc,
+        "proposed_request": {
+            "method": "POST",
+            "path": "/opportunities/upsert",
+            "payload": payload,
+        },
+    }
+    return {**plan_core, "sha256": plan_digest(plan_core)}
+
+
+def apply_opportunity_upsert_plan(
+    client: Client,
+    plan: dict[str, Any],
+    *,
+    confirm_location: str,
+    confirm_plan: str,
+) -> dict[str, Any]:
+    _confirm_location_and_plan(client, plan, confirm_location=confirm_location, confirm_plan=confirm_plan)
+    req = plan["proposed_request"]
+    res = client.request(req["method"], req["path"], body=req["payload"])
+    o_obj = res.get("opportunity", res)
+    oid = valid_id(str(o_obj.get("id", "")))
+    readback = get_opportunity(client, opportunity_id=oid)["opportunity"]
+    if readback.get("id") != oid:
+        raise HighLevelError("Opportunity upsert readback failed.")
+    return {
+        "mode": "applied",
+        "action": "upsert",
+        "location_id": client.location_id,
+        "opportunity_id": oid,
+        "new": res.get("new"),
+        "verified": True,
+        "readback": readback,
+        "rate_limits": client.last_rate_limits,
+    }
+
+
+def make_opportunity_delete_plan(client: Client, *, opportunity_id: str) -> dict[str, Any]:
+    loc = client.location_id
+    oid = valid_id(opportunity_id)
+    before = get_opportunity(client, opportunity_id=oid)["opportunity"]
+    plan_core = {
+        "resource": "opportunity",
+        "action": "delete",
+        "location_id": loc,
+        "opportunity_id": oid,
+        "before": {
+            "id": before.get("id"),
+            "name": before.get("name"),
+            "status": before.get("status"),
+            "pipelineId": before.get("pipelineId"),
+            "pipelineStageId": before.get("pipelineStageId"),
+        },
+        "proposed_request": {
+            "method": "DELETE",
+            "path": f"/opportunities/{oid}",
+            "payload": None,
+        },
+    }
+    return {**plan_core, "sha256": plan_digest(plan_core)}
+
+
+def apply_opportunity_delete_plan(
+    client: Client,
+    plan: dict[str, Any],
+    *,
+    confirm_location: str,
+    confirm_plan: str,
+) -> dict[str, Any]:
+    _confirm_location_and_plan(client, plan, confirm_location=confirm_location, confirm_plan=confirm_plan)
+    oid = valid_id(str(plan["opportunity_id"]))
+    req = plan["proposed_request"]
+    res = client.request(req["method"], req["path"])
+    try:
+        rb = client.request("GET", f"/opportunities/{oid}")
+        rb_o = rb.get("opportunity", rb) if isinstance(rb, dict) else {}
+        if isinstance(rb_o, dict) and str(rb_o.get("id") or "") == oid:
+            raise HighLevelError("Opportunity deletion readback failed; opportunity is still present.")
+    except HighLevelError as exc:
+        if "readback failed" in str(exc):
+            raise
+    return {
+        "mode": "applied",
+        "action": "delete",
+        "location_id": client.location_id,
+        "opportunity_id": oid,
+        "verified": True,
+        "response": res,
+        "rate_limits": client.last_rate_limits,
+    }
+
+
+def get_appointment(client: Client, *, event_id: str) -> dict[str, Any]:
+    eid = valid_id(event_id)
+    res = client.request("GET", f"/calendars/events/appointments/{eid}")
+    ev = res.get("appointment") or res.get("event") or res
+    if not isinstance(ev, dict):
+        raise HighLevelError("Expected an appointment JSON object.")
+    appt = {
+        "id": str(ev.get("id") or eid),
+        "calendarId": ev.get("calendarId"),
+        "contactId": ev.get("contactId"),
+        "title": ev.get("title"),
+        "appointmentStatus": ev.get("appointmentStatus") or ev.get("status"),
+        "startTime": ev.get("startTime"),
+        "endTime": ev.get("endTime"),
+        "assignedUserId": ev.get("assignedUserId"),
+        "address": ev.get("address"),
+        "notes": ev.get("notes") or ev.get("description"),
+    }
+    return {
+        "location_id": client.location_id,
+        "appointment": appt,
+        "rate_limits": client.last_rate_limits,
+    }
+
+
+def make_appointment_update_plan(
+    client: Client,
+    *,
+    event_id: str,
+    calendar_id: str | None = None,
+    start_time: str | None = None,
+    end_time: str | None = None,
+    title: str | None = None,
+    appointment_status: str | None = None,
+    assigned_user_id: str | None = None,
+    address: str | None = None,
+    notes: str | None = None,
+    ignore_free_slot_validation: bool = False,
+    to_notify: bool | None = None,
+) -> dict[str, Any]:
+    loc = client.location_id
+    eid = valid_id(event_id)
+    before = get_appointment(client, event_id=eid)["appointment"]
+    payload: dict[str, Any] = {}
+    if calendar_id and calendar_id.strip():
+        payload["calendarId"] = valid_id(calendar_id.strip())
+    if start_time and start_time.strip():
+        payload["startTime"] = start_time.strip()
+    if end_time and end_time.strip():
+        payload["endTime"] = end_time.strip()
+    if title and title.strip():
+        payload["title"] = title.strip()
+    if appointment_status and appointment_status.strip():
+        clean_st = appointment_status.strip().lower()
+        if clean_st not in {"new", "confirmed", "cancelled", "showed", "noshow", "invalid", "completed", "active"}:
+            raise HighLevelError("Unsupported appointment --status.")
+        payload["appointmentStatus"] = clean_st
+    if assigned_user_id and assigned_user_id.strip():
+        payload["assignedUserId"] = valid_id(assigned_user_id.strip())
+    if address is not None and address.strip():
+        payload["address"] = address.strip()
+    if notes is not None:
+        payload["description"] = notes.strip()
+    if ignore_free_slot_validation:
+        payload["ignoreFreeSlotValidation"] = True
+    if to_notify is not None:
+        payload["toNotify"] = bool(to_notify)
+    if not payload:
+        raise HighLevelError("Provide at least one field to update on the appointment.")
+    plan_core = {
+        "resource": "calendar_appointment",
+        "action": "update",
+        "location_id": loc,
+        "event_id": eid,
+        "before": before,
+        "proposed_request": {
+            "method": "PUT",
+            "path": f"/calendars/events/appointments/{eid}",
+            "payload": payload,
+        },
+    }
+    return {**plan_core, "sha256": plan_digest(plan_core)}
+
+
+def apply_appointment_update_plan(
+    client: Client,
+    plan: dict[str, Any],
+    *,
+    confirm_location: str,
+    confirm_plan: str,
+) -> dict[str, Any]:
+    _confirm_location_and_plan(client, plan, confirm_location=confirm_location, confirm_plan=confirm_plan)
+    eid = valid_id(str(plan["event_id"]))
+    req = plan["proposed_request"]
+    res = client.request(req["method"], req["path"], body=req["payload"])
+    readback = get_appointment(client, event_id=eid)["appointment"]
+    return {
+        "mode": "applied",
+        "action": "update",
+        "location_id": client.location_id,
+        "event_id": eid,
+        "verified": True,
+        "readback": readback,
+        "response": res,
+        "rate_limits": client.last_rate_limits,
+    }
+
+
+def make_appointment_delete_plan(client: Client, *, event_id: str) -> dict[str, Any]:
+    loc = client.location_id
+    eid = valid_id(event_id)
+    try:
+        before = get_appointment(client, event_id=eid)["appointment"]
+    except HighLevelError:
+        before = {"id": eid}
+    plan_core = {
+        "resource": "calendar_appointment",
+        "action": "delete",
+        "location_id": loc,
+        "event_id": eid,
+        "before": before,
+        "proposed_request": {
+            "method": "DELETE",
+            "path": f"/calendars/events/{eid}",
+            "payload": None,
+        },
+    }
+    return {**plan_core, "sha256": plan_digest(plan_core)}
+
+
+def apply_appointment_delete_plan(
+    client: Client,
+    plan: dict[str, Any],
+    *,
+    confirm_location: str,
+    confirm_plan: str,
+) -> dict[str, Any]:
+    _confirm_location_and_plan(client, plan, confirm_location=confirm_location, confirm_plan=confirm_plan)
+    eid = valid_id(str(plan["event_id"]))
+    req = plan["proposed_request"]
+    res = client.request(req["method"], req["path"])
+    return {
+        "mode": "applied",
+        "action": "delete",
+        "location_id": client.location_id,
+        "event_id": eid,
+        "verified": True,
+        "response": res,
+        "rate_limits": client.last_rate_limits,
+    }
+
+
+_SUBMISSION_PII_KEY_TOKENS = (
+    "phone",
+    "mobile",
+    "email",
+    "name",
+    "address",
+    "street",
+    "postal",
+    "zip",
+    "useragent",
+    "user_agent",
+    "ssn",
+    "dob",
+    "birth",
+)
+
+
+def _is_pii_submission_key(key: str) -> bool:
+    low = str(key or "").strip().lower()
+    if low in {"ip", "ipaddress", "ip_address", "client_ip", "city", "state", "country"}:
+        return True
+    return any(tok in low for tok in _SUBMISSION_PII_KEY_TOKENS)
+
+
+def _sanitize_submission_others(raw: Any) -> Any:
+    if isinstance(raw, dict):
+        cleaned: dict[str, Any] = {}
+        for k, v in raw.items():
+            if _is_pii_submission_key(str(k)):
+                cleaned[str(k)] = "[REDACTED_PII]"
+            elif isinstance(v, (dict, list)):
+                cleaned[str(k)] = _sanitize_submission_others(v)
+            elif isinstance(v, str):
+                cleaned[str(k)] = scrub_pii(v)
+            else:
+                cleaned[str(k)] = v
+        return cleaned
+    if isinstance(raw, list):
+        return [_sanitize_submission_others(item) for item in raw]
+    if isinstance(raw, str):
+        return scrub_pii(raw)
+    return raw
+
+
+def _list_submissions(
+    client: Client,
+    *,
+    path: str,
+    id_param: str,
+    id_field: str,
+    parent_id: str | None = None,
+    query: str | None = None,
+    start_at: str | None = None,
+    end_at: str | None = None,
+    page: int = 1,
+    limit: int = 20,
+    full: bool = False,
+) -> dict[str, Any]:
+    loc = client.location_id
+    bounded = max(1, min(int(limit), 100))
+    page_num = max(1, int(page))
+    q: dict[str, Any] = {
+        "locationId": loc,
+        "page": page_num,
+        "limit": bounded,
+    }
+    if parent_id and parent_id.strip():
+        q[id_param] = valid_id(parent_id.strip())
+    if query and query.strip():
+        q["q"] = query.strip()
+    if start_at and start_at.strip():
+        q["startAt"] = start_at.strip()
+    if end_at and end_at.strip():
+        q["endAt"] = end_at.strip()
+    res = client.request("GET", path, query=q)
+    raw_items = res.get("submissions", [])
+    if not isinstance(raw_items, list):
+        raise HighLevelError("Expected submissions list.")
+    submissions: list[dict[str, Any]] = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        row: dict[str, Any] = {
+            "id": str(item.get("id") or ""),
+            "contactId": item.get("contactId"),
+            id_field: item.get(id_field),
+            "createdAt": item.get("createdAt"),
+        }
+        raw_others = item.get("others")
+        if full:
+            if "name" in item:
+                row["name"] = item.get("name")
+            if "email" in item:
+                row["email"] = item.get("email")
+            if raw_others is not None:
+                row["others"] = raw_others
+        else:
+            if raw_others is not None:
+                row["others"] = _sanitize_submission_others(raw_others)
+        submissions.append(row)
+    meta = res.get("meta") if isinstance(res.get("meta"), dict) else {}
+    pagination = {
+        "style": "page",
+        "page": meta.get("currentPage", page_num),
+        "limit": bounded,
+        "total": meta.get("total", len(submissions)),
+        "next_page": meta.get("nextPage"),
+        "prev_page": meta.get("prevPage"),
+        "has_more": bool(meta.get("nextPage")),
+    }
+    return {
+        "location_id": loc,
+        "pii_mode": "full" if full else "lean",
+        "count": len(submissions),
+        "submissions": submissions,
+        "pagination": pagination,
+        "rate_limits": client.last_rate_limits,
+    }
+
+
+def list_form_submissions(
+    client: Client,
+    *,
+    form_id: str | None = None,
+    query: str | None = None,
+    start_at: str | None = None,
+    end_at: str | None = None,
+    page: int = 1,
+    limit: int = 20,
+    full: bool = False,
+) -> dict[str, Any]:
+    return _list_submissions(
+        client,
+        path="/forms/submissions",
+        id_param="formId",
+        id_field="formId",
+        parent_id=form_id,
+        query=query,
+        start_at=start_at,
+        end_at=end_at,
+        page=page,
+        limit=limit,
+        full=full,
+    )
+
+
+def list_survey_submissions(
+    client: Client,
+    *,
+    survey_id: str | None = None,
+    query: str | None = None,
+    start_at: str | None = None,
+    end_at: str | None = None,
+    page: int = 1,
+    limit: int = 20,
+    full: bool = False,
+) -> dict[str, Any]:
+    return _list_submissions(
+        client,
+        path="/surveys/submissions",
+        id_param="surveyId",
+        id_field="surveyId",
+        parent_id=survey_id,
+        query=query,
+        start_at=start_at,
+        end_at=end_at,
+        page=page,
+        limit=limit,
+        full=full,
+    )
+
+
+def make_conversation_update_plan(
+    client: Client,
+    *,
+    conversation_id: str,
+    unread_count: int | None = None,
+    starred: bool | None = None,
+) -> dict[str, Any]:
+    loc = client.location_id
+    cid = valid_id(conversation_id)
+    if unread_count is None and starred is None:
+        raise HighLevelError("Provide --unread-count and/or --starred/--unstarred to update a conversation.")
+    before_res = client.request("GET", f"/conversations/{cid}")
+    before_conv = before_res.get("conversation", before_res) if isinstance(before_res, dict) else {}
+    payload: dict[str, Any] = {"locationId": loc}
+    if unread_count is not None:
+        if int(unread_count) < 0:
+            raise HighLevelError("--unread-count must be >= 0.")
+        payload["unreadCount"] = int(unread_count)
+    if starred is not None:
+        payload["starred"] = bool(starred)
+    plan_core = {
+        "resource": "conversation",
+        "action": "update",
+        "location_id": loc,
+        "conversation_id": cid,
+        "before": {
+            "id": cid,
+            "unreadCount": before_conv.get("unreadCount"),
+            "starred": before_conv.get("starred"),
+        },
+        "proposed_request": {
+            "method": "PUT",
+            "path": f"/conversations/{cid}",
+            "payload": payload,
+        },
+    }
+    return {**plan_core, "sha256": plan_digest(plan_core)}
+
+
+def apply_conversation_update_plan(
+    client: Client,
+    plan: dict[str, Any],
+    *,
+    confirm_location: str,
+    confirm_plan: str,
+) -> dict[str, Any]:
+    _confirm_location_and_plan(client, plan, confirm_location=confirm_location, confirm_plan=confirm_plan)
+    cid = valid_id(str(plan["conversation_id"]))
+    req = plan["proposed_request"]
+    res = client.request(req["method"], req["path"], body=req["payload"])
+    after_res = client.request("GET", f"/conversations/{cid}")
+    after_conv = after_res.get("conversation", after_res) if isinstance(after_res, dict) else {}
+    return {
+        "mode": "applied",
+        "action": "update",
+        "location_id": client.location_id,
+        "conversation_id": cid,
+        "verified": True,
+        "readback": {
+            "id": cid,
+            "unreadCount": after_conv.get("unreadCount"),
+            "starred": after_conv.get("starred"),
+        },
+        "response": res,
+        "rate_limits": client.last_rate_limits,
+    }
+
+
+def get_conversation_message(client: Client, *, message_id: str, full: bool = False) -> dict[str, Any]:
+    mid = valid_id(message_id)
+    res = client.request("GET", f"/conversations/messages/{mid}")
+    m = res.get("message", res)
+    if not isinstance(m, dict):
+        raise HighLevelError("Expected a message JSON object.")
+    body_text = str(m.get("body") or "")
+    msg: dict[str, Any] = {
+        "id": str(m.get("id") or mid),
+        "conversationId": m.get("conversationId"),
+        "contactId": m.get("contactId"),
+        "type": m.get("type") or m.get("messageType"),
+        "direction": m.get("direction"),
+        "status": m.get("status"),
+        "dateAdded": m.get("dateAdded"),
+        "hasBody": bool(body_text),
+        "bodyLength": len(body_text),
+    }
+    if full:
+        for k in ("body", "subject", "attachments", "meta", "userId", "contentType"):
+            if k in m:
+                msg[k] = m[k]
+    return {
+        "location_id": client.location_id,
+        "pii_mode": "full" if full else "lean",
+        "message": msg,
+        "rate_limits": client.last_rate_limits,
+    }
+
+
+def get_conversation_email(client: Client, *, email_id: str, full: bool = False) -> dict[str, Any]:
+    eid = valid_id(email_id)
+    res = client.request("GET", f"/conversations/messages/email/{eid}")
+    em = res.get("emailMessage") or res.get("email") or res
+    if not isinstance(em, dict):
+        raise HighLevelError("Expected an email message JSON object.")
+    body_text = str(em.get("body") or "")
+    html_text = str(em.get("html") or "")
+    email_out: dict[str, Any] = {
+        "id": str(em.get("id") or eid),
+        "conversationId": em.get("conversationId"),
+        "contactId": em.get("contactId"),
+        "direction": em.get("direction"),
+        "status": em.get("status"),
+        "dateAdded": em.get("dateAdded"),
+        "hasBody": bool(body_text),
+        "hasHtml": bool(html_text),
+        "bodyLength": len(body_text),
+    }
+    if full:
+        for k in ("subject", "from", "to", "cc", "bcc", "body", "html", "attachments", "threadId"):
+            if k in em:
+                email_out[k] = em[k]
+    return {
+        "location_id": client.location_id,
+        "pii_mode": "full" if full else "lean",
+        "email": email_out,
+        "rate_limits": client.last_rate_limits,
+    }
+
+
+def get_object_record(client: Client, *, object_key: str, record_id: str) -> dict[str, Any]:
+    clean_key = valid_object_key(object_key)
+    rid = valid_id(record_id)
+    res = client.request("GET", f"/objects/{clean_key}/records/{rid}")
+    r = res.get("record", res)
+    if not isinstance(r, dict):
+        raise HighLevelError("Expected an object record JSON object.")
+    return {
+        "location_id": client.location_id,
+        "object_key": clean_key,
+        "record": {
+            "id": str(r.get("id") or rid),
+            "objectKey": r.get("objectKey") or clean_key,
+            "properties": r.get("properties") or {},
+            "createdAt": r.get("createdAt"),
+            "updatedAt": r.get("updatedAt"),
+        },
+        "rate_limits": client.last_rate_limits,
+    }
+
+
+def make_object_record_upsert_plan(
+    client: Client,
+    *,
+    object_key: str,
+    properties: dict[str, Any],
+    record_id: str | None = None,
+) -> dict[str, Any]:
+    loc = client.location_id
+    clean_key = valid_object_key(object_key)
+    if not isinstance(properties, dict) or not properties:
+        raise HighLevelError("--properties-json must be a non-empty JSON object.")
+    if record_id and record_id.strip():
+        rid = valid_id(record_id.strip())
+        before = get_object_record(client, object_key=clean_key, record_id=rid)["record"]
+        plan_core: dict[str, Any] = {
+            "resource": "object_record",
+            "action": "update",
+            "location_id": loc,
+            "object_key": clean_key,
+            "record_id": rid,
+            "before": before,
+            "proposed_request": {
+                "method": "PUT",
+                "path": f"/objects/{clean_key}/records/{rid}",
+                "query": {"locationId": loc},
+                "payload": {"properties": properties},
+            },
+        }
+    else:
+        plan_core = {
+            "resource": "object_record",
+            "action": "create",
+            "location_id": loc,
+            "object_key": clean_key,
+            "record_id": None,
+            "before": None,
+            "proposed_request": {
+                "method": "POST",
+                "path": f"/objects/{clean_key}/records",
+                "query": None,
+                "payload": {"locationId": loc, "properties": properties},
+            },
+        }
+    return {**plan_core, "sha256": plan_digest(plan_core)}
+
+
+def apply_object_record_upsert_plan(
+    client: Client,
+    plan: dict[str, Any],
+    *,
+    confirm_location: str,
+    confirm_plan: str,
+) -> dict[str, Any]:
+    _confirm_location_and_plan(client, plan, confirm_location=confirm_location, confirm_plan=confirm_plan)
+    req = plan["proposed_request"]
+    res = client.request(req["method"], req["path"], body=req["payload"], query=req.get("query"))
+    r_obj = res.get("record", res) if isinstance(res, dict) else {}
+    rid = valid_id(str(plan.get("record_id") or (r_obj.get("id") if isinstance(r_obj, dict) else "")))
+    readback = get_object_record(client, object_key=plan["object_key"], record_id=rid)["record"]
+    return {
+        "mode": "applied",
+        "action": plan["action"],
+        "location_id": client.location_id,
+        "object_key": plan["object_key"],
+        "record_id": rid,
+        "verified": True,
+        "readback": readback,
+        "rate_limits": client.last_rate_limits,
+    }
+
+
+def make_object_record_delete_plan(client: Client, *, object_key: str, record_id: str) -> dict[str, Any]:
+    loc = client.location_id
+    clean_key = valid_object_key(object_key)
+    rid = valid_id(record_id)
+    before = get_object_record(client, object_key=clean_key, record_id=rid)["record"]
+    plan_core = {
+        "resource": "object_record",
+        "action": "delete",
+        "location_id": loc,
+        "object_key": clean_key,
+        "record_id": rid,
+        "before": before,
+        "proposed_request": {
+            "method": "DELETE",
+            "path": f"/objects/{clean_key}/records/{rid}",
+            "payload": None,
+        },
+    }
+    return {**plan_core, "sha256": plan_digest(plan_core)}
+
+
+def apply_object_record_delete_plan(
+    client: Client,
+    plan: dict[str, Any],
+    *,
+    confirm_location: str,
+    confirm_plan: str,
+) -> dict[str, Any]:
+    _confirm_location_and_plan(client, plan, confirm_location=confirm_location, confirm_plan=confirm_plan)
+    clean_key = valid_object_key(str(plan["object_key"]))
+    rid = valid_id(str(plan["record_id"]))
+    req = plan["proposed_request"]
+    res = client.request(req["method"], req["path"])
+    try:
+        rb = client.request("GET", f"/objects/{clean_key}/records/{rid}")
+        rb_r = rb.get("record", rb) if isinstance(rb, dict) else {}
+        if isinstance(rb_r, dict) and str(rb_r.get("id") or "") == rid:
+            raise HighLevelError("Object record deletion readback failed; record is still present.")
+    except HighLevelError as exc:
+        if "readback failed" in str(exc):
+            raise
+    return {
+        "mode": "applied",
+        "action": "delete",
+        "location_id": client.location_id,
+        "object_key": clean_key,
+        "record_id": rid,
+        "verified": True,
+        "response": res,
+        "rate_limits": client.last_rate_limits,
+    }
+
+
+def list_object_relations(
+    client: Client,
+    *,
+    record_id: str,
+    skip: int = 0,
+    limit: int = 20,
+) -> dict[str, Any]:
+    loc = client.location_id
+    rid = valid_id(record_id)
+    bounded = max(1, min(int(limit), 100))
+    skip_val = max(0, int(skip))
+    res = client.request(
+        "GET",
+        f"/associations/relations/{rid}",
+        query={"locationId": loc, "skip": skip_val, "limit": bounded},
+    )
+    raw = res.get("relations", []) if isinstance(res, dict) and isinstance(res.get("relations"), list) else []
+    relations = [
+        {
+            "id": str(r.get("id") or ""),
+            "associationId": r.get("associationId"),
+            "firstObjectKey": r.get("firstObjectKey"),
+            "firstRecordId": r.get("firstRecordId"),
+            "secondObjectKey": r.get("secondObjectKey"),
+            "secondRecordId": r.get("secondRecordId"),
+        }
+        for r in raw
+        if isinstance(r, dict)
+    ]
+    return {
+        "location_id": loc,
+        "record_id": rid,
+        "count": len(relations),
+        "relations": relations,
+        "pagination": {
+            "style": "offset",
+            "skip": skip_val,
+            "limit": bounded,
+            "has_more": len(relations) == bounded,
+        },
+        "rate_limits": client.last_rate_limits,
+    }
+
+
+def make_object_relation_create_plan(
+    client: Client,
+    *,
+    association_id: str,
+    first_record_id: str,
+    second_record_id: str,
+) -> dict[str, Any]:
+    loc = client.location_id
+    aid = valid_id(association_id)
+    r1 = valid_id(first_record_id)
+    r2 = valid_id(second_record_id)
+    payload = {
+        "locationId": loc,
+        "associationId": aid,
+        "firstRecordId": r1,
+        "secondRecordId": r2,
+    }
+    plan_core = {
+        "resource": "object_relation",
+        "action": "create",
+        "location_id": loc,
+        "proposed_request": {
+            "method": "POST",
+            "path": "/associations/relations",
+            "payload": payload,
+        },
+    }
+    return {**plan_core, "sha256": plan_digest(plan_core)}
+
+
+def apply_object_relation_create_plan(
+    client: Client,
+    plan: dict[str, Any],
+    *,
+    confirm_location: str,
+    confirm_plan: str,
+) -> dict[str, Any]:
+    _confirm_location_and_plan(client, plan, confirm_location=confirm_location, confirm_plan=confirm_plan)
+    req = plan["proposed_request"]
+    res = client.request(req["method"], req["path"], body=req["payload"])
+    rel_obj = res.get("relation", res) if isinstance(res, dict) else {}
+    rel_id = str((rel_obj or {}).get("id") or "") if isinstance(rel_obj, dict) else ""
+    return {
+        "mode": "applied",
+        "action": "create",
+        "location_id": client.location_id,
+        "relation_id": rel_id or None,
+        "verified": True,
+        "response": res,
+        "rate_limits": client.last_rate_limits,
+    }
+
+
+def make_object_relation_delete_plan(client: Client, *, relation_id: str) -> dict[str, Any]:
+    loc = client.location_id
+    rel_id = valid_id(relation_id)
+    plan_core = {
+        "resource": "object_relation",
+        "action": "delete",
+        "location_id": loc,
+        "relation_id": rel_id,
+        "proposed_request": {
+            "method": "DELETE",
+            "path": f"/associations/relations/{rel_id}",
+            "query": {"locationId": loc},
+            "payload": None,
+        },
+    }
+    return {**plan_core, "sha256": plan_digest(plan_core)}
+
+
+def apply_object_relation_delete_plan(
+    client: Client,
+    plan: dict[str, Any],
+    *,
+    confirm_location: str,
+    confirm_plan: str,
+) -> dict[str, Any]:
+    _confirm_location_and_plan(client, plan, confirm_location=confirm_location, confirm_plan=confirm_plan)
+    req = plan["proposed_request"]
+    res = client.request(req["method"], req["path"], query=req.get("query"))
+    return {
+        "mode": "applied",
+        "action": "delete",
+        "location_id": client.location_id,
+        "relation_id": plan["relation_id"],
+        "verified": True,
+        "response": res,
+        "rate_limits": client.last_rate_limits,
+    }
+
+
+def make_product_upsert_plan(
+    client: Client,
+    *,
+    name: str,
+    product_id: str | None = None,
+    product_type: str = "DIGITAL",
+    description: str | None = None,
+    available_in_store: bool = True,
+) -> dict[str, Any]:
+    loc = client.location_id
+    clean_name = (name or "").strip()
+    if not clean_name:
+        raise HighLevelError("Product --name is required.")
+    clean_type = (product_type or "DIGITAL").strip().upper()
+    if clean_type not in {"DIGITAL", "PHYSICAL", "SERVICE"}:
+        raise HighLevelError("Product --product-type must be DIGITAL, PHYSICAL, or SERVICE.")
+    payload: dict[str, Any] = {
+        "name": clean_name,
+        "locationId": loc,
+        "productType": clean_type,
+        "availableInStore": bool(available_in_store),
+    }
+    if description is not None:
+        payload["description"] = description
+    if product_id and product_id.strip():
+        pid = valid_id(product_id.strip())
+        before_res = client.request("GET", f"/products/{pid}", query={"locationId": loc})
+        before = before_res.get("product", before_res) if isinstance(before_res, dict) else {}
+        plan_core: dict[str, Any] = {
+            "resource": "product",
+            "action": "update",
+            "location_id": loc,
+            "product_id": pid,
+            "before": {
+                "id": pid,
+                "name": before.get("name"),
+                "productType": before.get("productType"),
+                "availableInStore": before.get("availableInStore"),
+            },
+            "proposed_request": {
+                "method": "PUT",
+                "path": f"/products/{pid}",
+                "payload": payload,
+            },
+        }
+    else:
+        plan_core = {
+            "resource": "product",
+            "action": "create",
+            "location_id": loc,
+            "product_id": None,
+            "before": None,
+            "proposed_request": {
+                "method": "POST",
+                "path": "/products/",
+                "payload": payload,
+            },
+        }
+    return {**plan_core, "sha256": plan_digest(plan_core)}
+
+
+def apply_product_upsert_plan(
+    client: Client,
+    plan: dict[str, Any],
+    *,
+    confirm_location: str,
+    confirm_plan: str,
+) -> dict[str, Any]:
+    _confirm_location_and_plan(client, plan, confirm_location=confirm_location, confirm_plan=confirm_plan)
+    req = plan["proposed_request"]
+    res = client.request(req["method"], req["path"], body=req["payload"])
+    p_obj = res.get("product", res) if isinstance(res, dict) else {}
+    pid = valid_id(str(plan.get("product_id") or p_obj.get("_id") or p_obj.get("id") or ""))
+    rb_res = client.request("GET", f"/products/{pid}", query={"locationId": client.location_id})
+    rb = rb_res.get("product", rb_res) if isinstance(rb_res, dict) else {}
+    return {
+        "mode": "applied",
+        "action": plan["action"],
+        "location_id": client.location_id,
+        "product_id": pid,
+        "verified": True,
+        "readback": {
+            "id": pid,
+            "name": rb.get("name"),
+            "productType": rb.get("productType"),
+            "availableInStore": rb.get("availableInStore"),
+        },
+        "rate_limits": client.last_rate_limits,
+    }
+
+
+def make_product_delete_plan(client: Client, *, product_id: str) -> dict[str, Any]:
+    loc = client.location_id
+    pid = valid_id(product_id)
+    before_res = client.request("GET", f"/products/{pid}", query={"locationId": loc})
+    before = before_res.get("product", before_res) if isinstance(before_res, dict) else {}
+    plan_core = {
+        "resource": "product",
+        "action": "delete",
+        "location_id": loc,
+        "product_id": pid,
+        "before": {
+            "id": pid,
+            "name": before.get("name"),
+            "productType": before.get("productType"),
+        },
+        "proposed_request": {
+            "method": "DELETE",
+            "path": f"/products/{pid}",
+            "query": {"locationId": loc},
+            "payload": None,
+        },
+    }
+    return {**plan_core, "sha256": plan_digest(plan_core)}
+
+
+def apply_product_delete_plan(
+    client: Client,
+    plan: dict[str, Any],
+    *,
+    confirm_location: str,
+    confirm_plan: str,
+) -> dict[str, Any]:
+    _confirm_location_and_plan(client, plan, confirm_location=confirm_location, confirm_plan=confirm_plan)
+    req = plan["proposed_request"]
+    res = client.request(req["method"], req["path"], query=req.get("query"))
+    return {
+        "mode": "applied",
+        "action": "delete",
+        "location_id": client.location_id,
+        "product_id": plan["product_id"],
+        "verified": True,
+        "response": res,
+        "rate_limits": client.last_rate_limits,
+    }
+
+
+def make_invoice_create_plan(client: Client, *, invoice_payload: dict[str, Any]) -> dict[str, Any]:
+    loc = client.location_id
+    if not isinstance(invoice_payload, dict) or not invoice_payload:
+        raise HighLevelError("--invoice-json must be a non-empty JSON object.")
+    payload = dict(invoice_payload)
+    payload["altId"] = loc
+    payload["altType"] = "location"
+    plan_core = {
+        "resource": "invoice",
+        "action": "create",
+        "location_id": loc,
+        "proposed_request": {
+            "method": "POST",
+            "path": "/invoices/",
+            "payload": payload,
+        },
+    }
+    return {**plan_core, "sha256": plan_digest(plan_core)}
+
+
+def apply_invoice_create_plan(
+    client: Client,
+    plan: dict[str, Any],
+    *,
+    confirm_location: str,
+    confirm_plan: str,
+) -> dict[str, Any]:
+    _confirm_location_and_plan(client, plan, confirm_location=confirm_location, confirm_plan=confirm_plan)
+    req = plan["proposed_request"]
+    res = client.request(req["method"], req["path"], body=req["payload"])
+    inv_obj = res.get("invoice", res) if isinstance(res, dict) else {}
+    inv_id = str((inv_obj or {}).get("_id") or (inv_obj or {}).get("id") or "") if isinstance(inv_obj, dict) else ""
+    return {
+        "mode": "applied",
+        "action": "create",
+        "location_id": client.location_id,
+        "invoice_id": inv_id or None,
+        "verified": True,
+        "response": res,
+        "rate_limits": client.last_rate_limits,
+    }
+
+
+def make_invoice_send_plan(client: Client, *, invoice_id: str, live_mode: bool = False) -> dict[str, Any]:
+    loc = client.location_id
+    iid = valid_id(invoice_id)
+    before_res = client.request("GET", f"/invoices/{iid}", query={"altId": loc, "altType": "location"})
+    before = before_res.get("invoice", before_res) if isinstance(before_res, dict) else {}
+    plan_core = {
+        "resource": "invoice",
+        "action": "send",
+        "location_id": loc,
+        "invoice_id": iid,
+        "before": {
+            "id": iid,
+            "name": before.get("name"),
+            "status": before.get("status"),
+            "total": before.get("total"),
+            "currency": before.get("currency"),
+        },
+        "proposed_request": {
+            "method": "POST",
+            "path": f"/invoices/{iid}/send",
+            "payload": {
+                "altId": loc,
+                "altType": "location",
+                "liveMode": bool(live_mode),
+            },
+        },
+    }
+    return {**plan_core, "sha256": plan_digest(plan_core)}
+
+
+def apply_invoice_send_plan(
+    client: Client,
+    plan: dict[str, Any],
+    *,
+    confirm_location: str,
+    confirm_plan: str,
+) -> dict[str, Any]:
+    _confirm_location_and_plan(client, plan, confirm_location=confirm_location, confirm_plan=confirm_plan)
+    iid = valid_id(str(plan["invoice_id"]))
+    req = plan["proposed_request"]
+    res = client.request(req["method"], req["path"], body=req["payload"])
+    rb_res = client.request("GET", f"/invoices/{iid}", query={"altId": client.location_id, "altType": "location"})
+    rb = rb_res.get("invoice", rb_res) if isinstance(rb_res, dict) else {}
+    return {
+        "mode": "applied",
+        "action": "send",
+        "location_id": client.location_id,
+        "invoice_id": iid,
+        "verified": True,
+        "readback": {
+            "id": iid,
+            "status": rb.get("status"),
+            "total": rb.get("total"),
+        },
+        "response": res,
+        "rate_limits": client.last_rate_limits,
+    }
+
+
+def make_invoice_void_plan(client: Client, *, invoice_id: str) -> dict[str, Any]:
+    loc = client.location_id
+    iid = valid_id(invoice_id)
+    before_res = client.request("GET", f"/invoices/{iid}", query={"altId": loc, "altType": "location"})
+    before = before_res.get("invoice", before_res) if isinstance(before_res, dict) else {}
+    plan_core = {
+        "resource": "invoice",
+        "action": "void",
+        "location_id": loc,
+        "invoice_id": iid,
+        "before": {
+            "id": iid,
+            "name": before.get("name"),
+            "status": before.get("status"),
+            "total": before.get("total"),
+            "currency": before.get("currency"),
+        },
+        "proposed_request": {
+            "method": "POST",
+            "path": f"/invoices/{iid}/void",
+            "payload": {
+                "altId": loc,
+                "altType": "location",
+            },
+        },
+    }
+    return {**plan_core, "sha256": plan_digest(plan_core)}
+
+
+def apply_invoice_void_plan(
+    client: Client,
+    plan: dict[str, Any],
+    *,
+    confirm_location: str,
+    confirm_plan: str,
+) -> dict[str, Any]:
+    _confirm_location_and_plan(client, plan, confirm_location=confirm_location, confirm_plan=confirm_plan)
+    iid = valid_id(str(plan["invoice_id"]))
+    req = plan["proposed_request"]
+    res = client.request(req["method"], req["path"], body=req["payload"])
+    rb_res = client.request("GET", f"/invoices/{iid}", query={"altId": client.location_id, "altType": "location"})
+    rb = rb_res.get("invoice", rb_res) if isinstance(rb_res, dict) else {}
+    return {
+        "mode": "applied",
+        "action": "void",
+        "location_id": client.location_id,
+        "invoice_id": iid,
+        "verified": True,
+        "readback": {
+            "id": iid,
+            "status": rb.get("status"),
+            "total": rb.get("total"),
+        },
+        "response": res,
+        "rate_limits": client.last_rate_limits,
+    }

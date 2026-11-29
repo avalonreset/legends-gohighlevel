@@ -51,13 +51,12 @@ Once [`cto-legends`](https://github.com/avalonreset/cto-legends) is installed, y
 
 | Surface | `legends-gohighlevel` Subcommands | What It Does |
 | :--- | :--- | :--- |
-| **Sub-Account Topology & Profiles** | `doctor`, `resources`, `subaccount-config`, `subaccount-profile-set`/`use`/`delete`, `profiles-matrix`, `subaccount-audit`, `subaccount-rebrand-audit`, `location`, `subaccount-users` | Manages named sub-account PIT profiles (`--profile`), verifies runtime and token readiness, and audits sub-account health and residual template brand strings. |
-| **Provisioning, Snapshots V2 & Batch Cloning** | `location-provision`, `location-create`, `location-rename`, `user-create`, `snapshots-list`, `snapshot-inspect`, `snapshot-create`, `snapshot-refresh`, `snapshot-push`, `snapshot-share-link`, `location-batch-clone`, `location-clone-audit` | Provisions blank sub-accounts and un-nerfed Account/Admin users pure-API (bypassing UI wizard drift), or clones $N$ sub-accounts from a V2 snapshot, bulk-drafts cloned workflows, runs 5-layer un-nerf + optional Stripe hold, mints 180-scope `pit-...` tokens, and verifies every layer. |
-| **Workflow X-Ray, v3 & Atomic Rebrand** | `workflows`, `workflow-step-types`, `workflow-inspect`, `workflow-logs`, `workflow-validate`, `workflow-status`, `agency-workflows`, `agency-workflow-xray`, `workflow-steps-rebrand`, `workflow-bulk-status`, `subaccount-rebrand`, `location-rebrand` | X-rays internal workflow step graphs (`workflowData.templates`) for hardcoded sender emails, Meta CAPI `pixel_id`, webhooks, and brand leaks; rewrites steps or converts senders to `{{custom_values.*}}` (`--templatize-senders`); and rebrands locations atomically. |
-| **Funnels, Custom Fields, Values & Links** | `funnels`, `forms`, `surveys`, `email-templates`, `blogs`, `medias`, `custom-values`, `custom-value-upsert`/`delete`, `custom-fields`, `custom-field-upsert`/`delete`, `trigger-links`, `trigger-link-upsert`/`delete` | Inventories funnels (`--include-redirects`), forms, surveys, email templates, custom fields, custom values, and trigger links with preview-first upserts and deletions. |
-| **CRM, Pipelines, Calendars & Commerce** | `pipelines`, `opportunities`, `opportunity-update`, `contacts`, `contact-upsert`, `contact-tag`, `contact-notes`, `contact-note`, `contact-tasks`, `contact-task-upsert`, `tags`, `tag-upsert`/`delete`, `calendars`, `calendar-slots`, `calendar-events`, `calendar-update`, `appointment-create`, `conversations`, `conversation-messages`, `conversation-send`, `products`, `invoices`, `transactions` | PII-lean contact and conversation inspection (`--full` is explicit opt-in) plus hash-locked CRM, pipeline opportunity, calendar booking, and commerce operations with API readback. |
-| **Agent Studio AI, Custom Objects & Social** | `voice-ai-agents`, `voice-ai-calls`, `conversation-ai-agents`, `objects`, `object-records`, `associations`, `social-accounts`, `social-posts`, `x-bridge-status`, `x-bridge-sync` | Inspects Voice AI agents, PII-lean call logs, Conversation AI bots, Custom Objects v2, Associations v2, and social planner bridge state. |
-| **5-Layer Governance, PITs & A2P 10DLC** | `agency-config`, `live-audit`, `agency-locations`, `agency-users`, `user-inspect`, `user-create`, `location-unnerf`, `user-unnerf`, `user-sync-locations`, `dashboard-permissions`, `unlock-dashboards`, `smtp-status`, `smtp-unlock`, `rebilling-status`, `rebilling-sync`, `saas-hold-release`, `location-full-unnerf`, `pit-list`, `pit-create`, `pit-delete`, `email-domains`, `a2p-*`, `rebilling-audit`, `scope-audit`, `smtp-audit`, `dashboard-audit` | Live 5-layer agency auditing, hold-safe rebilling exclusion guards and hold release, headless 180-scope PIT lifecycle, A2P 10DLC preflight and Trust Center staging, and offline deterministic governance calculators. |
+| **Sub-Account Topology & Profiles (Track A)** | `doctor --live --all-lanes`, `resources`, `subaccount-config`, `subaccount-profile-set --verify`, `subaccount-profile-test`, `subaccount-profile-use`/`delete`, `profiles-matrix`, `subaccount-audit`, `subaccount-rebrand-audit`, `location`, `subaccount-users` | Manages named sub-account PIT profiles (`--profile`), flags shell env overrides, probes read lanes with exact `missing_scopes` checklists, and degrades gracefully per lane on partial-scope PITs. |
+| **CRM, Pipelines, Leads, Calendars & Inbox (Track A)** | `contacts`, `contact-get`/`upsert`/`delete`/`tag`, `contact-workflow-add`/`remove`, `contact-notes`/`note`/`note-delete`, `contact-tasks`/`task-upsert`/`task-delete`, `pipelines`, `opportunities`, `opportunity-get`/`create`/`upsert`/`update`/`delete`, `calendars`, `calendar-slots`, `calendar-events`, `calendar-update`, `appointment-get`/`create`/`update`/`delete`, `conversations`, `conversation-update`/`messages`/`message-get`/`email-get`/`send`, `form-submissions`, `survey-submissions` | Full daily sub-account CRM CRUD with strict PII-lean defaults (`--full` explicit opt-in), ISO-to-epoch-ms calendar slot normalization, normalized pagination, and hash-locked readback verification. |
+| **Funnels, Custom Fields, Custom Objects & Commerce (Track A)** | `funnels`, `forms`, `surveys`, `email-templates`, `blogs`, `medias`, `custom-values`, `custom-value-upsert`/`delete`, `custom-fields`, `custom-field-upsert`/`delete`, `trigger-links`, `trigger-link-upsert`/`delete`, `tags`, `tag-upsert`/`delete`, `objects`, `object-records`, `object-record-get`/`upsert`/`delete`, `associations`, `object-relations`, `object-relation-create`/`delete`, `voice-ai-agents`/`calls`, `conversation-ai-agents`, `social-accounts`/`posts`/`post-create`/`post-delete`, `products`, `product-upsert`/`delete`, `invoices`, `invoice-create`/`send`/`void`, `transactions`, `x-bridge-status`/`sync` | Inventories and manages funnels (`--include-redirects`), custom fields (`--model`), Custom Objects v2 records and relations, Agent Studio AI, Social Planner posts, products, and invoices with preview-first confirmation. |
+| **Provisioning, Snapshots V2 & Batch Cloning (Track B)** | `location-provision`, `location-create`, `location-rename`, `user-create`, `snapshots-list`, `snapshot-inspect`, `snapshot-create`, `snapshot-refresh`, `snapshot-push`, `snapshot-share-link`, `location-batch-clone`, `location-clone-audit` | Provisions blank sub-accounts and un-nerfed Account/Admin users pure-API (bypassing UI wizard drift), or clones $N$ sub-accounts from a V2 snapshot, bulk-drafts cloned workflows, runs 5-layer un-nerf + optional Stripe hold, mints 180-scope `pit-...` tokens, and verifies every layer. |
+| **Workflow X-Ray, v3 & Atomic Rebrand (Track A & B)** | `workflows`, `workflow-step-types`, `workflow-inspect`, `workflow-logs`, `workflow-validate`, `workflow-status`, `agency-workflows`, `agency-workflow-xray`, `workflow-steps-rebrand`, `workflow-bulk-status`, `subaccount-rebrand`, `location-rebrand` | X-rays internal workflow step graphs (`workflowData.templates`) for hardcoded sender emails, Meta CAPI `pixel_id`, webhooks, and brand leaks; rewrites steps or converts senders to `{{custom_values.*}}` (`--templatize-senders`); and rebrands locations atomically (skipping Agency-only Business Profile cleanly on sub-account PITs). |
+| **5-Layer Governance, PITs & A2P 10DLC (Track B)** | `agency-config`, `live-audit`, `agency-locations`, `agency-users`, `user-inspect`, `user-create`, `location-unnerf`, `user-unnerf`, `user-sync-locations`, `dashboard-permissions`, `unlock-dashboards`, `smtp-status`, `smtp-unlock`, `rebilling-status`, `rebilling-sync`, `saas-hold-release`, `location-full-unnerf`, `pit-list`, `pit-create`, `pit-delete`, `email-domains`, `a2p-*`, `rebilling-audit`, `scope-audit`, `smtp-audit`, `dashboard-audit` | Live 5-layer agency auditing, hold-safe rebilling exclusion guards and hold release, headless 180-scope PIT lifecycle, A2P 10DLC preflight and Trust Center staging, and offline deterministic governance calculators. |
 
 ### 3. Hash-locked CRM, pipeline, and contact mutations with blast-radius protection and `legends-empire` vault pack
 
@@ -72,25 +71,24 @@ Once [`cto-legends`](https://github.com/avalonreset/cto-legends) is installed, y
 ## Quick start
 
 ```sh
-# 1. Verify offline runtime health, packaged resources, and deterministic governance calculators
+# 1. Verify offline runtime health and packaged resources (no credentials needed)
 legends-gohighlevel doctor
 legends-gohighlevel resources
-legends-gohighlevel rebilling-audit --wallet-topup 10.00 --markup 5 --location-id LOCATION_ID
-legends-gohighlevel scope-audit --role admin --account-type account
 
-# 2. Configure a sub-account profile and audit topology, funnels, workflows, and custom fields
-legends-gohighlevel subaccount-profile-set --profile-name client-a --location-id LOCATION_ID --pit @/path/to/pit.txt --set-default
-legends-gohighlevel doctor --live
+# 2. Track A (Sub-Account & Multi-Location PIT Operator): save, verify, and audit
+legends-gohighlevel subaccount-profile-set --profile-name client-a --location-id LOCATION_ID --pit @/path/to/pit.txt --set-default --verify
+legends-gohighlevel doctor --live --all-lanes
 legends-gohighlevel subaccount-audit
-legends-gohighlevel subaccount-rebrand-audit --brand-terms "oldbrand,olddomain.com"
 legends-gohighlevel profiles-matrix
 
-# 3. Preview and apply a hash-locked CRM, pipeline, or custom-value mutation with API readback
-legends-gohighlevel custom-value-upsert --name "Support Email" --value "help@example.com"
-legends-gohighlevel custom-value-upsert --name "Support Email" --value "help@example.com" \
+# 3. Track A: preview and apply a hash-locked CRM, pipeline, or custom-value mutation with readback
+legends-gohighlevel contact-upsert --email "jane@example.com" --first-name "Jane" --company-name "Acme LLC" \
+  --custom-fields-json '{"contact.lead_score": "92"}'
+legends-gohighlevel contact-upsert --email "jane@example.com" --first-name "Jane" --company-name "Acme LLC" \
+  --custom-fields-json '{"contact.lead_score": "92"}' \
   --apply --confirm-location YOUR_LOCATION_ID --confirm-plan SHA256_FROM_PREVIEW
 
-# 4. Run a live 5-layer agency audit, X-ray workflow steps, or batch-clone V2 snapshots
+# 4. Track B (Agency Owner): live 5-layer audit, workflow X-ray, or batch-clone V2 snapshots
 legends-gohighlevel live-audit
 legends-gohighlevel agency-workflow-xray --location-id LOCATION_ID --brand-terms "oldbrand,olddomain.com"
 legends-gohighlevel location-batch-clone --source-location-id SOURCE_LOC_ID --snapshot-id SNAPSHOT_ID \
@@ -100,20 +98,27 @@ legends-gohighlevel location-batch-clone --source-location-id SOURCE_LOC_ID --sn
 ## Reference
 
 <details>
-<summary><strong>Full sub-account CRM, Workflows v3, Voice AI, Commerce, and Social Bridge command reference</strong></summary>
+<summary><strong>Track A: Full sub-account CRM, Pipelines, Appointments, Leads, Workflows v3, Voice AI, Custom Objects, and Commerce command reference</strong></summary>
 
-For live sub-account CRM operations, load `GHL_PIT` (a sub-account Private Integration Token starting with `pit-`, or `GHL_ACCESS_TOKEN`) and `GHL_LOCATION_ID` from your secret manager into the process environment, or configure named sub-account profiles in `~/.config/legends-gohighlevel/config.json` (selectable via `--profile <name>` or `GHL_PROFILE`).
+For live sub-account operations, load `GHL_PIT` (a sub-account Private Integration Token starting with `pit-`, or `GHL_ACCESS_TOKEN`) and `GHL_LOCATION_ID` from your secret manager into the process environment, or configure named sub-account profiles in `~/.config/legends-gohighlevel/config.json` (selectable via `--profile <name>` or `GHL_PROFILE`). Sub-account operators do not need agency backend credentials.
 
 ```sh
-# Read-only sub-account discovery across 26 API v2 & v3 resource families
+# Profile setup, verification, and read-only sub-account discovery (PII-lean by default)
 legends-gohighlevel subaccount-config
+legends-gohighlevel subaccount-profile-set --profile-name client-a --location-id LOCATION_ID --pit @/path/to/pit.txt --set-default --verify
+legends-gohighlevel subaccount-profile-test --profile-name client-a --all-lanes
+legends-gohighlevel subaccount-audit
+legends-gohighlevel subaccount-rebrand-audit --brand-terms "oldbrand,olddomain.com"
+legends-gohighlevel profiles-matrix
 legends-gohighlevel location
 legends-gohighlevel subaccount-users
 legends-gohighlevel pipelines
 legends-gohighlevel opportunities --status open --limit 20
+legends-gohighlevel opportunity-get --opportunity-id OPP_ID
 legends-gohighlevel calendars
-legends-gohighlevel calendar-slots --calendar-id CALENDAR_ID --start-date 1793491200000 --end-date 1793664000000
+legends-gohighlevel calendar-slots --calendar-id CALENDAR_ID --start-date 2026-12-01 --end-date 2026-12-03
 legends-gohighlevel calendar-events --calendar-id CALENDAR_ID
+legends-gohighlevel appointment-get --event-id EVENT_ID
 legends-gohighlevel workflows
 legends-gohighlevel workflow-step-types
 legends-gohighlevel workflow-inspect --workflow-id WORKFLOW_ID
@@ -122,7 +127,9 @@ legends-gohighlevel workflow-validate --definition-json ./workflow-def.json
 legends-gohighlevel email-templates --limit 100
 legends-gohighlevel trigger-links
 legends-gohighlevel forms --limit 50
+legends-gohighlevel form-submissions --form-id FORM_ID --limit 20
 legends-gohighlevel surveys --limit 50
+legends-gohighlevel survey-submissions --survey-id SURVEY_ID --limit 20
 legends-gohighlevel funnels --include-redirects
 legends-gohighlevel tags
 legends-gohighlevel medias --limit 50
@@ -135,32 +142,59 @@ legends-gohighlevel social-posts --limit 25
 legends-gohighlevel x-bridge-status
 legends-gohighlevel objects
 legends-gohighlevel object-records --object-key custom_objects.vehicles --limit 20
+legends-gohighlevel object-record-get --object-key custom_objects.vehicles --record-id RECORD_ID
 legends-gohighlevel associations
+legends-gohighlevel object-relations --record-id RECORD_ID
 legends-gohighlevel voice-ai-agents
 legends-gohighlevel voice-ai-calls --limit 20
 legends-gohighlevel conversation-ai-agents
 legends-gohighlevel custom-values
-legends-gohighlevel custom-fields
+legends-gohighlevel custom-fields --model contact
 legends-gohighlevel contacts --limit 20
+legends-gohighlevel contact-get --contact-id CONTACT_ID
 legends-gohighlevel contact-notes --contact-id CONTACT_ID
 legends-gohighlevel contact-tasks --contact-id CONTACT_ID
-legends-gohighlevel conversations --limit 20
+legends-gohighlevel conversations --status unread --limit 20
 legends-gohighlevel conversation-messages --conversation-id CONVERSATION_ID
+legends-gohighlevel conversation-message-get --message-id MESSAGE_ID
+legends-gohighlevel conversation-email-get --email-id EMAIL_ID
 
-# Preview-first sub-account CRM, calendar, rebrand, and workflow mutations (repeat with --apply --confirm-location <id> --confirm-plan <sha256>)
-legends-gohighlevel subaccount-update --name "New Brand LLC" --website "https://newbrand.com"
-legends-gohighlevel subaccount-rebrand --name "New Brand LLC" --replace-from "OldBrand,oldbrand.com" --replace-to "NewBrand,newbrand.com"
-legends-gohighlevel custom-field-upsert --name "VAT Number" --data-type TEXT
+# Preview-first sub-account mutations (repeat with --apply --confirm-location <id> --confirm-plan <sha256>)
+legends-gohighlevel subaccount-rebrand --replace-from "OldBrand,oldbrand.com" --replace-to "NewBrand,newbrand.com"
+legends-gohighlevel custom-value-upsert --name "Support Email" --value "help@example.com"
+legends-gohighlevel custom-field-upsert --name "VAT Number" --data-type TEXT --model contact
 legends-gohighlevel trigger-link-upsert --name "Booking CTA" --redirect-to "https://newbrand.com/book"
 legends-gohighlevel calendar-update --calendar-id CALENDAR_ID --name "Discovery Call" --active
 legends-gohighlevel appointment-create --calendar-id CALENDAR_ID --contact-id CONTACT_ID --start-time "2026-12-01T14:00:00Z" --title "Discovery Call"
+legends-gohighlevel appointment-update --event-id EVENT_ID --status confirmed --to-notify
+legends-gohighlevel appointment-delete --event-id EVENT_ID
 legends-gohighlevel tag-upsert --name "vip-client"
-legends-gohighlevel contact-upsert --email "jane@example.com" --first-name "Jane" --tags "vip-client"
+legends-gohighlevel contact-upsert --email "jane@example.com" --first-name "Jane" --company-name "Acme LLC" --custom-fields-json '{"contact.lead_score": "92"}'
+legends-gohighlevel contact-delete --contact-id CONTACT_ID
 legends-gohighlevel contact-tag --contact-id CONTACT_ID --tags "booked-call"
+legends-gohighlevel contact-workflow-add --contact-id CONTACT_ID --workflow-id WORKFLOW_ID
+legends-gohighlevel contact-workflow-remove --contact-id CONTACT_ID --workflow-id WORKFLOW_ID
 legends-gohighlevel contact-note --contact-id CONTACT_ID --body "Completed discovery call."
+legends-gohighlevel contact-note-delete --contact-id CONTACT_ID --note-id NOTE_ID
 legends-gohighlevel contact-task-upsert --contact-id CONTACT_ID --title "Send onboarding deck"
+legends-gohighlevel contact-task-delete --contact-id CONTACT_ID --task-id TASK_ID
+legends-gohighlevel conversation-update --conversation-id CONVERSATION_ID --unread-count 0 --starred
 legends-gohighlevel conversation-send --contact-id CONTACT_ID --type SMS --message "Looking forward to our call!"
-legends-gohighlevel opportunity-update --opportunity-id OPP_ID --status won --monetary-value 2500
+legends-gohighlevel opportunity-create --pipeline-id PIPELINE_ID --contact-id CONTACT_ID --title "Enterprise Deal" --monetary-value 5000
+legends-gohighlevel opportunity-upsert --pipeline-id PIPELINE_ID --contact-id CONTACT_ID --title "Enterprise Deal" --stage-id STAGE_ID
+legends-gohighlevel opportunity-update --opportunity-id OPP_ID --status lost --lost-reason-id REASON_ID
+legends-gohighlevel opportunity-delete --opportunity-id OPP_ID
+legends-gohighlevel object-record-upsert --object-key custom_objects.vehicles --properties-json '{"make":"Ford"}'
+legends-gohighlevel object-record-delete --object-key custom_objects.vehicles --record-id RECORD_ID
+legends-gohighlevel object-relation-create --association-id ASSOC_ID --first-record-id CONTACT_ID --second-record-id RECORD_ID
+legends-gohighlevel object-relation-delete --relation-id RELATION_ID
+legends-gohighlevel social-post-create --account-ids ACCT_1 --user-id USER_ID --summary "Launch update" --status draft
+legends-gohighlevel social-post-delete --post-id POST_ID
+legends-gohighlevel product-upsert --name "Onboarding Retainer" --product-type SERVICE
+legends-gohighlevel product-delete --product-id PROD_ID
+legends-gohighlevel invoice-create --invoice-json ./invoice.json
+legends-gohighlevel invoice-send --invoice-id INV_ID
+legends-gohighlevel invoice-void --invoice-id INV_ID
 legends-gohighlevel workflow-status --workflow-id WORKFLOW_ID --status published
 legends-gohighlevel x-bridge-sync
 ```
@@ -168,7 +202,7 @@ legends-gohighlevel x-bridge-sync
 </details>
 
 <details>
-<summary><strong>Agency 5-layer governance, Snapshots V2 batch cloning, Workflow X-Ray, and A2P 10DLC Trust Center commands</strong></summary>
+<summary><strong>Track B: Agency 5-layer governance, Snapshots V2 batch cloning, Workflow X-Ray, and A2P 10DLC Trust Center commands</strong></summary>
 
 For live agency governance over `backend.leadconnectorhq.com`, set `GHL_TOKEN_ID` in the environment or configure `~/.config/legends-gohighlevel/agency.json` (with `company_id`, `worker_ssh`, `worker_container`, and `worker_user_id` for a remote headless worker):
 

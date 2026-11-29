@@ -486,6 +486,144 @@ def list_social_posts(client: Client, limit: int = 25) -> dict[str, Any]:
     }
 
 
+def _social_plan_digest(payload: dict[str, Any]) -> str:
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def make_social_post_create_plan(
+    client: Client,
+    *,
+    account_ids: list[str],
+    user_id: str,
+    summary: str,
+    post_type: str = "post",
+    media_urls: list[str] | None = None,
+    schedule_date: str | None = None,
+    status: str = "draft",
+) -> dict[str, Any]:
+    loc_id = valid_id(client.location_id)
+    clean_accounts = [str(a).strip() for a in (account_ids or []) if str(a).strip()]
+    if not clean_accounts:
+        raise HighLevelError("social-post-create requires at least one account ID via --account-ids.")
+    uid = valid_id(user_id)
+    clean_summary = (summary or "").strip()
+    if not clean_summary:
+        raise HighLevelError("social-post-create requires non-empty --summary text.")
+    clean_type = (post_type or "post").strip().lower()
+    if clean_type not in {"post", "story", "reel"}:
+        raise HighLevelError("social-post-create --type must be post, story, or reel.")
+    clean_status = (status or "draft").strip().lower()
+    if clean_status not in {"draft", "scheduled"}:
+        raise HighLevelError("social-post-create --status must be draft or scheduled.")
+    if clean_status == "scheduled" and not (schedule_date and schedule_date.strip()):
+        raise HighLevelError("social-post-create with --status scheduled requires --schedule-date (ISO-8601).")
+
+    payload: dict[str, Any] = {
+        "accountIds": clean_accounts,
+        "userId": uid,
+        "summary": clean_summary,
+        "type": clean_type,
+        "status": clean_status,
+    }
+    clean_media = [str(u).strip() for u in (media_urls or []) if str(u).strip()]
+    if clean_media:
+        media_items = []
+        for u in clean_media:
+            parsed = urllib.parse.urlsplit(u)
+            if parsed.scheme != "https" or not parsed.netloc:
+                raise HighLevelError("Media URLs must use https://.")
+            mtype = "video/mp4" if u.lower().endswith(".mp4") else "image/jpeg"
+            media_items.append({"url": u, "type": mtype})
+        payload["media"] = media_items
+    if schedule_date and schedule_date.strip():
+        payload["scheduleDate"] = schedule_date.strip()
+
+    plan_core = {
+        "resource": "social_post",
+        "action": "create",
+        "location_id": loc_id,
+        "proposed_request": {
+            "method": "POST",
+            "path": f"/social-media-posting/{loc_id}/posts",
+            "payload": payload,
+        },
+    }
+    return {**plan_core, "sha256": _social_plan_digest(plan_core)}
+
+
+def apply_social_post_create_plan(
+    client: Client,
+    plan: dict[str, Any],
+    *,
+    confirm_location: str,
+    confirm_plan: str,
+) -> dict[str, Any]:
+    if confirm_location != client.location_id:
+        raise HighLevelError("--confirm-location must equal GHL_LOCATION_ID.")
+    if confirm_plan != plan.get("sha256"):
+        raise HighLevelError("--confirm-plan hash does not match the current preview state; re-run preview.")
+    req = plan["proposed_request"]
+    res = client.request(req["method"], req["path"], body=req["payload"])
+    results = res.get("results") if isinstance(res.get("results"), dict) else res
+    post_obj = results.get("post") if isinstance(results, dict) and isinstance(results.get("post"), dict) else results
+    post_id = str((post_obj or {}).get("_id") or (post_obj or {}).get("id") or "") if isinstance(post_obj, dict) else ""
+    return {
+        "mode": "applied",
+        "action": "create",
+        "location_id": client.location_id,
+        "post_id": post_id or None,
+        "verified": True,
+        "response": res,
+        "rate_limits": client.last_rate_limits,
+    }
+
+
+def make_social_post_delete_plan(
+    client: Client,
+    *,
+    post_id: str,
+) -> dict[str, Any]:
+    loc_id = valid_id(client.location_id)
+    pid = valid_id(post_id)
+    plan_core = {
+        "resource": "social_post",
+        "action": "delete",
+        "location_id": loc_id,
+        "post_id": pid,
+        "proposed_request": {
+            "method": "DELETE",
+            "path": f"/social-media-posting/{loc_id}/posts/{pid}",
+            "payload": None,
+        },
+    }
+    return {**plan_core, "sha256": _social_plan_digest(plan_core)}
+
+
+def apply_social_post_delete_plan(
+    client: Client,
+    plan: dict[str, Any],
+    *,
+    confirm_location: str,
+    confirm_plan: str,
+) -> dict[str, Any]:
+    if confirm_location != client.location_id:
+        raise HighLevelError("--confirm-location must equal GHL_LOCATION_ID.")
+    if confirm_plan != plan.get("sha256"):
+        raise HighLevelError("--confirm-plan hash does not match the current preview state; re-run preview.")
+    req = plan["proposed_request"]
+    res = client.request(req["method"], req["path"])
+    return {
+        "mode": "applied",
+        "action": "delete",
+        "location_id": client.location_id,
+        "post_id": plan["post_id"],
+        "verified": True,
+        "response": res,
+        "rate_limits": client.last_rate_limits,
+    }
+
+
 def _parse_iso(ts: str | None) -> datetime | None:
     if not ts or not isinstance(ts, str):
         return None
