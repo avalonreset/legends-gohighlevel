@@ -7,6 +7,7 @@ import json
 import re
 import time
 from typing import Any
+import urllib.parse
 
 from .api import (
     API_VERSION_2021_04,
@@ -45,6 +46,27 @@ EXTENDED_LANES = (
 )
 
 _HTTP_STATUS_RE = re.compile(r"\bHTTP\s+(\d{3})\b")
+_MONGO_OBJECT_ID_RE = re.compile(r"^[0-9a-fA-F]{24}$")
+_DEFAULT_READBACK_DELAYS: tuple[float, ...] = (0.35, 0.7, 1.0, 1.5)
+
+
+def _poll_readback(
+    predicate,
+    *,
+    delays: tuple[float, ...] | list[float] | None = None,
+):
+    """Run predicate() immediately, then retry after each delay until truthy."""
+    schedule = _DEFAULT_READBACK_DELAYS if delays is None else tuple(delays)
+    result = predicate()
+    if result:
+        return result
+    for delay in schedule:
+        if delay > 0:
+            time.sleep(delay)
+        result = predicate()
+        if result:
+            return result
+    return result
 
 
 def _extract_http_status(exc: HighLevelError) -> int | None:
@@ -99,6 +121,7 @@ def probe_live_lanes(client: Client, *, all_lanes: bool = False) -> dict[str, An
     lanes: list[dict[str, Any]] = []
     missing_scopes: list[str] = []
     passed = 0
+    skipped = 0
     first_calendar_id: str | None = None
     location_name: str | None = None
 
@@ -161,7 +184,7 @@ def probe_live_lanes(client: Client, *, all_lanes: bool = False) -> dict[str, An
                     "note": "No calendars found in location to probe /calendars/events.",
                 }
             )
-            passed += 1
+            skipped += 1
 
     total = len(lanes)
     return {
@@ -172,6 +195,7 @@ def probe_live_lanes(client: Client, *, all_lanes: bool = False) -> dict[str, An
         "location_id": loc,
         "location_name": location_name,
         "lanes_passed": passed,
+        "lanes_skipped": skipped,
         "lanes_total": total,
         "missing_scopes": missing_scopes,
         "lanes": lanes,
@@ -403,9 +427,10 @@ def list_objects(client: Client) -> dict[str, Any]:
         {
             "id": str(o.get("id") or ""),
             "key": o.get("key"),
+            "type": o.get("type"),
             "labels": o.get("labels"),
             "primaryDisplayProperty": o.get("primaryDisplayProperty"),
-            "standard": bool(o.get("standard", False)),
+            "standard": bool(o.get("standard")) or str(o.get("type", "")).upper() == "SYSTEM_DEFINED",
         }
         for o in raw_objs
         if isinstance(o, dict)
@@ -506,13 +531,14 @@ def list_voice_ai_agents(client: Client) -> dict[str, Any]:
     }
 
 
-def list_voice_ai_calls(client: Client, limit: int = 20) -> dict[str, Any]:
+def list_voice_ai_calls(client: Client, limit: int = 20, *, page: int = 1) -> dict[str, Any]:
     loc = client.location_id
     bounded = max(1, min(int(limit), 100))
+    page_num = max(1, int(page))
     res = client.request(
         "GET",
         "/voice-ai/dashboard/call-logs",
-        query={"locationId": loc, "pageSize": bounded, "page": 1},
+        query={"locationId": loc, "pageSize": bounded, "page": page_num},
     )
     raw_logs = res.get("callLogs", [])
     if not isinstance(raw_logs, list):
@@ -529,12 +555,22 @@ def list_voice_ai_calls(client: Client, limit: int = 20) -> dict[str, Any]:
         for c in raw_logs
         if isinstance(c, dict)
     ]
+    raw_total = res.get("totalRecords", len(calls))
+    total_int = int(raw_total) if isinstance(raw_total, (int, float)) else len(calls)
+    has_more = bool(calls and len(calls) == bounded and (page_num * bounded) < total_int)
     return {
         "location_id": loc,
         "pii_mode": "lean",
         "count": len(calls),
-        "total": res.get("totalRecords", len(calls)),
+        "total": total_int,
         "call_logs": calls,
+        "pagination": {
+            "style": "page",
+            "page": page_num,
+            "limit": bounded,
+            "total": total_int,
+            "has_more": has_more,
+        },
         "rate_limits": client.last_rate_limits,
     }
 
@@ -688,6 +724,7 @@ def apply_workflow_status_plan(
         "status": plan["proposed"]["status"],
         "response": res,
         "verified": True,
+        "rate_limits": client.last_rate_limits,
     }
 
 
@@ -814,15 +851,32 @@ def search_contacts(
                     entry[k] = c[k]
         contacts.append(entry)
     meta = res.get("meta") if isinstance(res.get("meta"), dict) else {}
+    raw_total = res.get("total", meta.get("total"))
+    total_int = int(raw_total) if isinstance(raw_total, (int, float)) else None
+    page_num = max(1, int(page or 1)) if used_post else None
+    if not contacts or len(contacts) < bounded:
+        has_more = False
+    elif used_post:
+        has_more = bool(total_int is None or ((page_num or 1) * bounded) < total_int)
+    elif "nextPage" in meta:
+        has_more = bool(meta.get("nextPage")) and (
+            total_int is None or bool(start_after or start_after_id) or len(contacts) < total_int
+        )
+    elif "nextPageUrl" in meta:
+        has_more = bool(meta.get("nextPageUrl")) and (
+            total_int is None or bool(start_after or start_after_id) or len(contacts) < total_int
+        )
+    else:
+        has_more = bool(total_int is None or len(contacts) < total_int)
     pagination: dict[str, Any] = {
         "style": "page" if used_post else "dual_cursor",
         "limit": bounded,
-        "total": res.get("total", meta.get("total")),
-        "page": max(1, int(page or 1)) if used_post else None,
+        "total": raw_total,
+        "page": page_num,
         "start_after": meta.get("startAfter"),
         "start_after_id": meta.get("startAfterId"),
         "next_page_url": meta.get("nextPageUrl"),
-        "has_more": bool(meta.get("startAfterId") or meta.get("nextPageUrl") or (used_post and len(contacts) == bounded)),
+        "has_more": has_more,
     }
     return {
         "location_id": loc,
@@ -834,13 +888,32 @@ def search_contacts(
     }
 
 
-def get_contact(client: Client, *, contact_id: str, full: bool = False) -> dict[str, Any]:
-    """Get a single contact by ID (PII-lean by default; --full reveals customer contact fields)."""
+def _fetch_contact_raw(client: Client, contact_id: str) -> dict[str, Any]:
     cid = valid_id(contact_id)
-    res = client.request("GET", f"/contacts/{cid}")
+    try:
+        res = client.request("GET", f"/contacts/{cid}")
+    except HighLevelError as exc:
+        status_code = _extract_http_status(exc)
+        if status_code == 400:
+            msg = str(exc)
+            if "validation:" not in msg and "not found" not in msg.lower():
+                raise HighLevelError(
+                    f"Contact '{cid}' not found or invalid contact ID ({msg})",
+                    status_code=400,
+                    error_code=getattr(exc, "error_code", None) or "CONTACT_NOT_FOUND",
+                    error_kind="not_found_or_invalid_id",
+                ) from None
+        raise
     c = res.get("contact", res)
     if not isinstance(c, dict):
         raise HighLevelError("Expected a contact JSON object.")
+    return c
+
+
+def get_contact(client: Client, *, contact_id: str, full: bool = False) -> dict[str, Any]:
+    """Get a single contact by ID (PII-lean by default; --full reveals customer contact fields)."""
+    cid = valid_id(contact_id)
+    c = _fetch_contact_raw(client, cid)
     raw_cfs = c.get("customFields") if isinstance(c.get("customFields"), list) else []
     cf_keys = [
         str(item.get("key") or item.get("id") or "")
@@ -940,15 +1013,25 @@ def search_opportunities(
         if isinstance(o, dict)
     ]
     meta = res.get("meta") if isinstance(res.get("meta"), dict) else {}
+    raw_total = meta.get("total")
+    total_int = int(raw_total) if isinstance(raw_total, (int, float)) else None
+    current_page = meta.get("currentPage", page)
+    if not opps or len(opps) < bounded:
+        has_more = False
+    elif "nextPage" in meta:
+        has_more = bool(meta.get("nextPage"))
+    else:
+        page_num = int(current_page) if isinstance(current_page, (int, float)) and int(current_page) >= 1 else 1
+        has_more = bool(total_int is None or (page_num * bounded) < total_int)
     pagination = {
         "style": "dual_cursor",
         "limit": bounded,
-        "page": meta.get("currentPage", page),
+        "page": current_page,
         "total": meta.get("total", len(opps)),
         "start_after": meta.get("startAfter"),
         "start_after_id": meta.get("startAfterId"),
         "next_page": meta.get("nextPage"),
-        "has_more": bool(meta.get("nextPage") or meta.get("startAfterId")),
+        "has_more": has_more,
     }
     return {
         "location_id": loc,
@@ -1066,6 +1149,7 @@ def apply_custom_value_plan(
     *,
     confirm_location: str,
     confirm_plan: str,
+    readback_delays: tuple[float, ...] | list[float] | None = None,
 ) -> dict[str, Any]:
     loc = client.location_id
     if confirm_location != loc:
@@ -1078,14 +1162,20 @@ def apply_custom_value_plan(
         created = client.request("POST", f"/locations/{loc}/customValues", body=plan["proposed"])
         cv = created.get("customValue", created)
         new_id = valid_id(str(cv.get("id", "")))
-        after_list = list_custom_values(client)["custom_values"]
-        readback = next((item for item in after_list if item["id"] == new_id), None)
-        verified = bool(
-            readback
-            and readback["name"] == plan["proposed"]["name"]
-            and str(readback.get("value", "")) == plan["proposed"]["value"]
-        )
-        if not verified:
+
+        def _check_create() -> dict[str, Any] | None:
+            after_list = list_custom_values(client)["custom_values"]
+            rb = next((item for item in after_list if item["id"] == new_id), None)
+            if (
+                rb
+                and rb["name"] == plan["proposed"]["name"]
+                and str(rb.get("value", "")) == plan["proposed"]["value"]
+            ):
+                return rb
+            return None
+
+        readback = _poll_readback(_check_create, delays=readback_delays)
+        if not readback:
             raise HighLevelError("Custom value creation readback did not match the requested payload.")
         return {
             "mode": "applied",
@@ -1094,19 +1184,26 @@ def apply_custom_value_plan(
             "custom_value_id": new_id,
             "verified": True,
             "readback": readback,
+            "rate_limits": client.last_rate_limits,
         }
 
     cid = valid_id(str(plan["custom_value_id"]))
     if action == "update":
         client.request("PUT", f"/locations/{loc}/customValues/{cid}", body=plan["proposed"])
-        after_list = list_custom_values(client)["custom_values"]
-        readback = next((item for item in after_list if item["id"] == cid), None)
-        verified = bool(
-            readback
-            and readback["name"] == plan["proposed"]["name"]
-            and str(readback.get("value", "")) == plan["proposed"]["value"]
-        )
-        if not verified:
+
+        def _check_update() -> dict[str, Any] | None:
+            after_list = list_custom_values(client)["custom_values"]
+            rb = next((item for item in after_list if item["id"] == cid), None)
+            if (
+                rb
+                and rb["name"] == plan["proposed"]["name"]
+                and str(rb.get("value", "")) == plan["proposed"]["value"]
+            ):
+                return rb
+            return None
+
+        readback = _poll_readback(_check_update, delays=readback_delays)
+        if not readback:
             raise HighLevelError("Custom value update readback did not match the requested payload.")
         return {
             "mode": "applied",
@@ -1115,13 +1212,17 @@ def apply_custom_value_plan(
             "custom_value_id": cid,
             "verified": True,
             "readback": readback,
+            "rate_limits": client.last_rate_limits,
         }
 
     if action == "delete":
         client.request("DELETE", f"/locations/{loc}/customValues/{cid}")
-        after_list = list_custom_values(client)["custom_values"]
-        still_present = any(item["id"] == cid for item in after_list)
-        if still_present:
+
+        def _check_delete() -> bool:
+            after_list = list_custom_values(client)["custom_values"]
+            return not any(item["id"] == cid for item in after_list)
+
+        if not _poll_readback(_check_delete, delays=readback_delays):
             raise HighLevelError("Custom value deletion readback failed; record is still present.")
         return {
             "mode": "applied",
@@ -1129,6 +1230,7 @@ def apply_custom_value_plan(
             "location_id": loc,
             "custom_value_id": cid,
             "verified": True,
+            "rate_limits": client.last_rate_limits,
         }
 
     raise HighLevelError("Unsupported plan action.")
@@ -1145,6 +1247,10 @@ def list_calendar_free_slots(
     cid = valid_id(calendar_id)
     start_ms = _to_epoch_ms(start_date, end_of_day=False)
     end_ms = _to_epoch_ms(end_date, end_of_day=True)
+    if int(start_ms) > int(end_ms):
+        raise HighLevelError(
+            f"calendar-slots --start-date ({start_date}) must not be after --end-date ({end_date})."
+        )
     query: dict[str, Any] = {
         "startDate": start_ms,
         "endDate": end_ms,
@@ -1221,6 +1327,7 @@ def apply_tag_plan(
     *,
     confirm_location: str,
     confirm_plan: str,
+    readback_delays: tuple[float, ...] | list[float] | None = None,
 ) -> dict[str, Any]:
     loc = client.location_id
     if confirm_location != loc:
@@ -1236,17 +1343,30 @@ def apply_tag_plan(
             "tag_id": plan["tag_id"],
             "verified": True,
             "readback": plan["before"],
+            "rate_limits": client.last_rate_limits,
         }
     if action == "create":
         res = client.request("POST", f"/locations/{loc}/tags", body=plan["proposed"])
         tag_obj = res.get("tag", res)
         new_id = valid_id(str(tag_obj.get("id", "")))
-        rb_res = client.request("GET", f"/locations/{loc}/tags/{new_id}")
-        rb_tag = rb_res.get("tag", rb_res) if isinstance(rb_res, dict) else {}
-        if not rb_tag.get("id"):
-            after = list_tags(client)["tags"]
-            rb_tag = next((t for t in after if t["id"] == new_id), None) or {}
-        if str(rb_tag.get("name", "")).lower() != plan["proposed"]["name"].lower():
+        expected_name = plan["proposed"]["name"].lower()
+
+        def _check_tag() -> dict[str, Any] | None:
+            rb_tag: dict[str, Any] = {}
+            try:
+                rb_res = client.request("GET", f"/locations/{loc}/tags/{new_id}")
+                rb_tag = rb_res.get("tag", rb_res) if isinstance(rb_res, dict) else {}
+            except HighLevelError:
+                rb_tag = {}
+            if not rb_tag.get("id"):
+                after = list_tags(client)["tags"]
+                rb_tag = next((t for t in after if t["id"] == new_id), None) or {}
+            if str(rb_tag.get("name", "")).lower() == expected_name:
+                return rb_tag
+            return None
+
+        rb_tag = _poll_readback(_check_tag, delays=readback_delays)
+        if not rb_tag:
             raise HighLevelError("Tag creation readback did not match the requested payload.")
         return {
             "mode": "applied",
@@ -1255,6 +1375,7 @@ def apply_tag_plan(
             "tag_id": new_id,
             "verified": True,
             "readback": {"id": new_id, "name": rb_tag.get("name")},
+            "rate_limits": client.last_rate_limits,
         }
     if action == "delete":
         tid = valid_id(str(plan["tag_id"]))
@@ -1265,6 +1386,7 @@ def apply_tag_plan(
             "location_id": loc,
             "tag_id": tid,
             "verified": True,
+            "rate_limits": client.last_rate_limits,
         }
     raise HighLevelError("Unsupported tag plan action.")
 
@@ -1343,7 +1465,28 @@ def make_contact_upsert_plan(
         "proposed": payload,
     }
     if cid:
+        before_c = _fetch_contact_raw(client, cid)
+        raw_cfs = before_c.get("customFields") if isinstance(before_c.get("customFields"), list) else []
+        before_snapshot: dict[str, Any] = {
+            "id": str(before_c.get("id") or cid),
+            "type": before_c.get("type"),
+            "tags": before_c.get("tags") or [],
+            "dnd": before_c.get("dnd"),
+            "assignedTo": before_c.get("assignedTo"),
+            "dateUpdated": before_c.get("dateUpdated"),
+        }
+        for k in payload:
+            if k == "customFields":
+                before_snapshot["customFields_count"] = len(raw_cfs)
+                before_snapshot["customFields_keys"] = [
+                    str(item.get("key") or item.get("id") or "")
+                    for item in raw_cfs
+                    if isinstance(item, dict) and (item.get("key") or item.get("id"))
+                ]
+            elif k not in before_snapshot:
+                before_snapshot[k] = before_c.get(k)
         plan_core["contact_id"] = cid
+        plan_core["before"] = before_snapshot
     out = {**plan_core, "sha256": plan_digest(plan_core)}
     if clean_tags:
         out["warnings"] = [
@@ -1371,8 +1514,7 @@ def apply_contact_upsert_plan(
         res = client.request("POST", "/contacts/upsert", body=plan["proposed"])
         c_obj = res.get("contact", res)
         cid = valid_id(str(c_obj.get("id", "")))
-    readback_res = client.request("GET", f"/contacts/{cid}")
-    rb_contact = readback_res.get("contact", readback_res)
+    rb_contact = _fetch_contact_raw(client, cid)
     if str(rb_contact.get("id", "")) != cid:
         raise HighLevelError("Contact upsert readback failed.")
     return {
@@ -1387,6 +1529,7 @@ def apply_contact_upsert_plan(
             "tags": rb_contact.get("tags") or [],
             "dateUpdated": rb_contact.get("dateUpdated"),
         },
+        "rate_limits": client.last_rate_limits,
     }
 
 
@@ -1402,8 +1545,7 @@ def make_contact_tag_plan(
     clean_tags = [t.strip() for t in (tags or []) if t.strip()]
     if not clean_tags:
         raise HighLevelError("Provide at least one tag via --tags.")
-    before_res = client.request("GET", f"/contacts/{cid}")
-    before_contact = before_res.get("contact", before_res)
+    before_contact = _fetch_contact_raw(client, cid)
     before_tags = list(before_contact.get("tags") or [])
     plan_core = {
         "resource": "contact_tags",
@@ -1422,6 +1564,7 @@ def apply_contact_tag_plan(
     *,
     confirm_location: str,
     confirm_plan: str,
+    readback_delays: tuple[float, ...] | list[float] | None = None,
 ) -> dict[str, Any]:
     loc = client.location_id
     if confirm_location != loc:
@@ -1431,15 +1574,20 @@ def apply_contact_tag_plan(
     cid = valid_id(str(plan["contact_id"]))
     method = "DELETE" if plan["action"] == "remove_tags" else "POST"
     client.request(method, f"/contacts/{cid}/tags", body=plan["proposed"])
-    after_res = client.request("GET", f"/contacts/{cid}")
-    after_contact = after_res.get("contact", after_res)
-    after_tags = [str(t).lower() for t in (after_contact.get("tags") or [])]
     target_tags = [str(t).lower() for t in plan["proposed"]["tags"]]
-    if method == "POST":
-        verified = all(t in after_tags for t in target_tags)
-    else:
-        verified = all(t not in after_tags for t in target_tags)
-    if not verified:
+
+    def _check_tags() -> dict[str, Any] | None:
+        after_contact = _fetch_contact_raw(client, cid)
+        after_tags = [str(t).lower() for t in (after_contact.get("tags") or [])]
+        ok = (
+            all(t in after_tags for t in target_tags)
+            if method == "POST"
+            else all(t not in after_tags for t in target_tags)
+        )
+        return after_contact if ok else None
+
+    after_contact = _poll_readback(_check_tags, delays=readback_delays)
+    if not after_contact:
         raise HighLevelError("Contact tag mutation readback did not match requested tags.")
     return {
         "mode": "applied",
@@ -1448,6 +1596,7 @@ def apply_contact_tag_plan(
         "contact_id": cid,
         "verified": True,
         "tags": after_contact.get("tags") or [],
+        "rate_limits": client.last_rate_limits,
     }
 
 
@@ -1495,6 +1644,7 @@ def apply_contact_note_plan(
         "contact_id": cid,
         "note_id": nid,
         "verified": True,
+        "rate_limits": client.last_rate_limits,
     }
 
 
@@ -1567,6 +1717,7 @@ def apply_opportunity_update_plan(
     *,
     confirm_location: str,
     confirm_plan: str,
+    readback_delays: tuple[float, ...] | list[float] | None = None,
 ) -> dict[str, Any]:
     loc = client.location_id
     if confirm_location != loc:
@@ -1576,19 +1727,32 @@ def apply_opportunity_update_plan(
     oid = valid_id(str(plan["opportunity_id"]))
     target_path = str(plan.get("endpoint") or f"/opportunities/{oid}")
     client.request("PUT", target_path, body=plan["proposed"])
-    after_res = client.request("GET", f"/opportunities/{oid}")
-    after_opp = after_res.get("opportunity", after_res)
-    for k, v in plan["proposed"].items():
-        if k == "customFields":
-            continue
-        if k == "monetaryValue":
-            if abs(float(after_opp.get(k) or 0.0) - float(v)) > 1e-4:
-                raise HighLevelError("Opportunity update readback mismatch on field monetaryValue.")
-        elif k == "lostReasonId":
-            if after_opp.get(k) is not None and after_opp.get(k) != v:
-                raise HighLevelError("Opportunity update readback mismatch on field lostReasonId.")
-        elif after_opp.get(k) != v:
-            raise HighLevelError(f"Opportunity update readback mismatch on field {k}.")
+    mismatch_field: list[str] = []
+
+    def _check_opp() -> dict[str, Any] | None:
+        mismatch_field.clear()
+        after_res = client.request("GET", f"/opportunities/{oid}")
+        after_opp = after_res.get("opportunity", after_res)
+        for k, v in plan["proposed"].items():
+            if k == "customFields":
+                continue
+            if k == "monetaryValue":
+                if abs(float(after_opp.get(k) or 0.0) - float(v)) > 1e-4:
+                    mismatch_field.append("monetaryValue")
+                    return None
+            elif k == "lostReasonId":
+                if after_opp.get(k) is not None and after_opp.get(k) != v:
+                    mismatch_field.append("lostReasonId")
+                    return None
+            elif after_opp.get(k) != v:
+                mismatch_field.append(k)
+                return None
+        return after_opp
+
+    after_opp = _poll_readback(_check_opp, delays=readback_delays)
+    if not after_opp:
+        field_name = mismatch_field[0] if mismatch_field else "unknown"
+        raise HighLevelError(f"Opportunity update readback mismatch on field {field_name}.")
     return {
         "mode": "applied",
         "action": "update",
@@ -1604,6 +1768,7 @@ def apply_opportunity_update_plan(
             "assignedTo": after_opp.get("assignedTo"),
             "lostReasonId": after_opp.get("lostReasonId"),
         },
+        "rate_limits": client.last_rate_limits,
     }
 
 
@@ -2046,6 +2211,7 @@ def inspect_profiles_matrix(
                     "custom_values": cvs_res["count"] if cvs_res is not None else None,
                     "lanes_status": lanes_status,
                     "missing_scopes": missing_scopes,
+                    "rate_limits": c.last_rate_limits,
                 }
             )
         except HighLevelError as exc:
@@ -2112,7 +2278,13 @@ def make_subaccount_update_plan(
             "payload": updates,
         },
     }
-    return {**plan_core, "sha256": plan_digest(plan_core)}
+    out = {**plan_core, "sha256": plan_digest(plan_core)}
+    if getattr(client, "auth_kind", None) == "pit":
+        out["warnings"] = [
+            "PUT /locations/{locationId} requires Agency-only 'locations.write' scope; sub-account PITs receive HTTP 403. "
+            "Edit Business Profile fields in Settings > Business Profile, or use agency command 'location-rebrand' / 'location-rename'."
+        ]
+    return out
 
 
 def apply_subaccount_update_plan(
@@ -2411,6 +2583,7 @@ def list_conversation_messages(
     conversation_id: str,
     limit: int = 20,
     last_message_id: str | None = None,
+    full: bool = False,
 ) -> dict[str, Any]:
     cid = valid_id(conversation_id)
     bounded = max(1, min(int(limit), 100))
@@ -2433,19 +2606,26 @@ def list_conversation_messages(
         raw_list = raw_msgs
     else:
         raw_list = []
-    messages = [
-        {
+    messages: list[dict[str, Any]] = []
+    for m in raw_list:
+        if not isinstance(m, dict):
+            continue
+        body_text = str(m.get("body") or "")
+        entry: dict[str, Any] = {
             "id": str(m.get("id") or ""),
             "type": m.get("type") or m.get("messageType"),
             "direction": m.get("direction"),
             "status": m.get("status"),
-            "body": m.get("body"),
-            "subject": m.get("subject"),
             "dateAdded": m.get("dateAdded"),
+            "hasBody": bool(body_text),
+            "bodyLength": len(body_text),
         }
-        for m in raw_list
-        if isinstance(m, dict)
-    ]
+        if full:
+            if "body" in m:
+                entry["body"] = m.get("body")
+            if "subject" in m:
+                entry["subject"] = m.get("subject")
+        messages.append(entry)
     if not resp_last_id and messages:
         resp_last_id = messages[-1]["id"]
     pagination = {
@@ -2458,6 +2638,7 @@ def list_conversation_messages(
     return {
         "location_id": client.location_id,
         "conversation_id": cid,
+        "pii_mode": "full" if full else "lean",
         "count": len(messages),
         "messages": messages,
         "pagination": pagination,
@@ -2539,6 +2720,28 @@ def _apply_replacements(text: str, replacements: list[tuple[str, str]]) -> str:
     return out
 
 
+def _apply_url_replacements(url: str, replacements: list[tuple[str, str]]) -> str:
+    replaced = _apply_replacements(url, replacements)
+    if not replaced:
+        return replaced
+    try:
+        parts = urllib.parse.urlsplit(replaced)
+        if parts.scheme and parts.netloc:
+            if "@" in parts.netloc:
+                userinfo, hostport = parts.netloc.rsplit("@", 1)
+                new_netloc = f"{userinfo}@{hostport.lower()}"
+            else:
+                new_netloc = parts.netloc.lower()
+            return urllib.parse.urlunsplit(
+                (parts.scheme.lower(), new_netloc, parts.path, parts.query, parts.fragment)
+            )
+    except ValueError:
+        pass
+    if "://" not in replaced and "/" not in replaced and "." in replaced:
+        return replaced.lower()
+    return replaced
+
+
 def make_subaccount_rebrand_plan(
     client: Client,
     *,
@@ -2580,7 +2783,11 @@ def make_subaccount_rebrand_plan(
         if v is not None and str(v).strip():
             profile_updates[k] = str(v).strip()
         elif clean_pairs and isinstance(before_loc.get(k), str) and before_loc.get(k):
-            replaced = _apply_replacements(str(before_loc[k]), clean_pairs)
+            orig_val = str(before_loc[k])
+            if k in {"website", "logoUrl", "domain"} or orig_val.strip().lower().startswith(("http://", "https://")):
+                replaced = _apply_url_replacements(orig_val, clean_pairs)
+            else:
+                replaced = _apply_replacements(orig_val, clean_pairs)
             if replaced != before_loc[k]:
                 profile_updates[k] = replaced
 
@@ -2601,7 +2808,10 @@ def make_subaccount_rebrand_plan(
             new_val = cv_overrides[low_key][1]
             matched_override_keys.add(low_key)
         elif clean_pairs and old_val:
-            new_val = _apply_replacements(old_val, clean_pairs)
+            if old_val.strip().lower().startswith(("http://", "https://")):
+                new_val = _apply_url_replacements(old_val, clean_pairs)
+            else:
+                new_val = _apply_replacements(old_val, clean_pairs)
         if new_val != old_val:
             cv_mutations.append(
                 {
@@ -2646,7 +2856,7 @@ def make_subaccount_rebrand_plan(
             old_name = str(lk.get("name") or "")
             old_url = str(lk.get("redirectTo") or "")
             new_name = _apply_replacements(old_name, clean_pairs)
-            new_url = _apply_replacements(old_url, clean_pairs)
+            new_url = _apply_url_replacements(old_url, clean_pairs)
             if new_name != old_name or new_url != old_url:
                 link_mutations.append(
                     {
@@ -2712,7 +2922,14 @@ def make_subaccount_rebrand_plan(
             "calendars_changed": len(calendar_mutations),
         },
     }
-    return {**plan_core, "sha256": plan_digest(plan_core)}
+    out = {**plan_core, "sha256": plan_digest(plan_core)}
+    if getattr(client, "auth_kind", None) == "pit" and profile_updates:
+        out["warnings"] = [
+            "PUT /locations/{locationId} requires Agency-only 'locations.write' scope; sub-account PITs receive HTTP 403. "
+            "Applying 'subaccount-rebrand' will skip Business Profile updates with a warning and still apply Custom Values, Trigger Links, and Calendars. "
+            "Agency owners can use 'location-rebrand' to update Business Profile as well."
+        ]
+    return out
 
 
 def apply_subaccount_rebrand_plan(
@@ -3293,19 +3510,23 @@ def apply_contact_delete_plan(
     *,
     confirm_location: str,
     confirm_plan: str,
+    readback_delays: tuple[float, ...] | list[float] | None = None,
 ) -> dict[str, Any]:
     _confirm_location_and_plan(client, plan, confirm_location=confirm_location, confirm_plan=confirm_plan)
     cid = valid_id(str(plan["contact_id"]))
     req = plan["proposed_request"]
     res = client.request(req["method"], req["path"])
-    try:
-        rb = client.request("GET", f"/contacts/{cid}")
-        rb_c = rb.get("contact", rb) if isinstance(rb, dict) else {}
-        if isinstance(rb_c, dict) and str(rb_c.get("id") or "") == cid:
-            raise HighLevelError("Contact deletion readback failed; contact is still present.")
-    except HighLevelError as exc:
-        if "readback failed" in str(exc):
-            raise
+
+    def _check_deleted() -> bool:
+        try:
+            rb = client.request("GET", f"/contacts/{cid}")
+            rb_c = rb.get("contact", rb) if isinstance(rb, dict) else {}
+            return not (isinstance(rb_c, dict) and str(rb_c.get("id") or "") == cid)
+        except HighLevelError:
+            return True
+
+    if not _poll_readback(_check_deleted, delays=readback_delays):
+        raise HighLevelError("Contact deletion readback failed; contact is still present.")
     return {
         "mode": "applied",
         "action": "delete",
@@ -3408,14 +3629,19 @@ def apply_contact_note_delete_plan(
     *,
     confirm_location: str,
     confirm_plan: str,
+    readback_delays: tuple[float, ...] | list[float] | None = None,
 ) -> dict[str, Any]:
     _confirm_location_and_plan(client, plan, confirm_location=confirm_location, confirm_plan=confirm_plan)
     cid = valid_id(str(plan["contact_id"]))
     nid = valid_id(str(plan["note_id"]))
     req = plan["proposed_request"]
     res = client.request(req["method"], req["path"])
-    after_notes = list_contact_notes(client, contact_id=cid)["notes"]
-    if any(n["id"] == nid for n in after_notes):
+
+    def _check_deleted() -> bool:
+        after_notes = list_contact_notes(client, contact_id=cid)["notes"]
+        return not any(n["id"] == nid for n in after_notes)
+
+    if not _poll_readback(_check_deleted, delays=readback_delays):
         raise HighLevelError("Contact note deletion readback failed; note is still present.")
     return {
         "mode": "applied",
@@ -3459,14 +3685,19 @@ def apply_contact_task_delete_plan(
     *,
     confirm_location: str,
     confirm_plan: str,
+    readback_delays: tuple[float, ...] | list[float] | None = None,
 ) -> dict[str, Any]:
     _confirm_location_and_plan(client, plan, confirm_location=confirm_location, confirm_plan=confirm_plan)
     cid = valid_id(str(plan["contact_id"]))
     tid = valid_id(str(plan["task_id"]))
     req = plan["proposed_request"]
     res = client.request(req["method"], req["path"])
-    after_tasks = list_contact_tasks(client, contact_id=cid)["tasks"]
-    if any(t["id"] == tid for t in after_tasks):
+
+    def _check_deleted() -> bool:
+        after_tasks = list_contact_tasks(client, contact_id=cid)["tasks"]
+        return not any(t["id"] == tid for t in after_tasks)
+
+    if not _poll_readback(_check_deleted, delays=readback_delays):
         raise HighLevelError("Contact task deletion readback failed; task is still present.")
     return {
         "mode": "applied",
@@ -3688,19 +3919,23 @@ def apply_opportunity_delete_plan(
     *,
     confirm_location: str,
     confirm_plan: str,
+    readback_delays: tuple[float, ...] | list[float] | None = None,
 ) -> dict[str, Any]:
     _confirm_location_and_plan(client, plan, confirm_location=confirm_location, confirm_plan=confirm_plan)
     oid = valid_id(str(plan["opportunity_id"]))
     req = plan["proposed_request"]
     res = client.request(req["method"], req["path"])
-    try:
-        rb = client.request("GET", f"/opportunities/{oid}")
-        rb_o = rb.get("opportunity", rb) if isinstance(rb, dict) else {}
-        if isinstance(rb_o, dict) and str(rb_o.get("id") or "") == oid:
-            raise HighLevelError("Opportunity deletion readback failed; opportunity is still present.")
-    except HighLevelError as exc:
-        if "readback failed" in str(exc):
-            raise
+
+    def _check_deleted() -> bool:
+        try:
+            rb = client.request("GET", f"/opportunities/{oid}")
+            rb_o = rb.get("opportunity", rb) if isinstance(rb, dict) else {}
+            return not (isinstance(rb_o, dict) and str(rb_o.get("id") or "") == oid)
+        except HighLevelError:
+            return True
+
+    if not _poll_readback(_check_deleted, delays=readback_delays):
+        raise HighLevelError("Opportunity deletion readback failed; opportunity is still present.")
     return {
         "mode": "applied",
         "action": "delete",
@@ -4284,20 +4519,24 @@ def apply_object_record_delete_plan(
     *,
     confirm_location: str,
     confirm_plan: str,
+    readback_delays: tuple[float, ...] | list[float] | None = None,
 ) -> dict[str, Any]:
     _confirm_location_and_plan(client, plan, confirm_location=confirm_location, confirm_plan=confirm_plan)
     clean_key = valid_object_key(str(plan["object_key"]))
     rid = valid_id(str(plan["record_id"]))
     req = plan["proposed_request"]
     res = client.request(req["method"], req["path"])
-    try:
-        rb = client.request("GET", f"/objects/{clean_key}/records/{rid}")
-        rb_r = rb.get("record", rb) if isinstance(rb, dict) else {}
-        if isinstance(rb_r, dict) and str(rb_r.get("id") or "") == rid:
-            raise HighLevelError("Object record deletion readback failed; record is still present.")
-    except HighLevelError as exc:
-        if "readback failed" in str(exc):
-            raise
+
+    def _check_deleted() -> bool:
+        try:
+            rb = client.request("GET", f"/objects/{clean_key}/records/{rid}")
+            rb_r = rb.get("record", rb) if isinstance(rb, dict) else {}
+            return not (isinstance(rb_r, dict) and str(rb_r.get("id") or "") == rid)
+        except HighLevelError:
+            return True
+
+    if not _poll_readback(_check_deleted, delays=readback_delays):
+        raise HighLevelError("Object record deletion readback failed; record is still present.")
     return {
         "mode": "applied",
         "action": "delete",
@@ -4626,11 +4865,32 @@ def apply_invoice_create_plan(
     }
 
 
+def _get_invoice_for_plan(client: Client, invoice_id: str) -> dict[str, Any]:
+    loc = client.location_id
+    try:
+        before_res = client.request("GET", f"/invoices/{invoice_id}", query={"altId": loc, "altType": "location"})
+    except HighLevelError as exc:
+        status_code = _extract_http_status(exc)
+        if status_code == 500 or (status_code in {400, 404} and not _MONGO_OBJECT_ID_RE.fullmatch(invoice_id)):
+            format_note = (
+                " HighLevel invoice IDs are 24-character hex MongoDB ObjectIds (run 'invoices' to list valid IDs)."
+                if not _MONGO_OBJECT_ID_RE.fullmatch(invoice_id)
+                else " Verify the invoice ID exists in this location via 'invoices'."
+            )
+            raise HighLevelError(
+                f"Unable to load invoice '{invoice_id}' ({exc}).{format_note}",
+                status_code=status_code,
+                error_code=getattr(exc, "error_code", None),
+                error_kind=getattr(exc, "error_kind", None) or "invalid_invoice_id",
+            ) from None
+        raise
+    return before_res.get("invoice", before_res) if isinstance(before_res, dict) else {}
+
+
 def make_invoice_send_plan(client: Client, *, invoice_id: str, live_mode: bool = False) -> dict[str, Any]:
     loc = client.location_id
     iid = valid_id(invoice_id)
-    before_res = client.request("GET", f"/invoices/{iid}", query={"altId": loc, "altType": "location"})
-    before = before_res.get("invoice", before_res) if isinstance(before_res, dict) else {}
+    before = _get_invoice_for_plan(client, iid)
     plan_core = {
         "resource": "invoice",
         "action": "send",
@@ -4688,8 +4948,7 @@ def apply_invoice_send_plan(
 def make_invoice_void_plan(client: Client, *, invoice_id: str) -> dict[str, Any]:
     loc = client.location_id
     iid = valid_id(invoice_id)
-    before_res = client.request("GET", f"/invoices/{iid}", query={"altId": loc, "altType": "location"})
-    before = before_res.get("invoice", before_res) if isinstance(before_res, dict) else {}
+    before = _get_invoice_for_plan(client, iid)
     plan_core = {
         "resource": "invoice",
         "action": "void",

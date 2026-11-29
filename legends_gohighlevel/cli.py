@@ -316,6 +316,7 @@ def parser() -> argparse.ArgumentParser:
     sub.add_parser("voice-ai-agents", help="List Voice AI agents for GHL_LOCATION_ID.")
 
     voice_calls = sub.add_parser("voice-ai-calls", help="List Voice AI call logs (PII-lean metadata).")
+    voice_calls.add_argument("--page", type=int, default=1)
     voice_calls.add_argument("--limit", type=int, default=20)
 
     sub.add_parser("conversation-ai-agents", help="List Conversation AI agents for GHL_LOCATION_ID.")
@@ -838,10 +839,11 @@ def parser() -> argparse.ArgumentParser:
     cal_up.add_argument("--confirm-location")
     cal_up.add_argument("--confirm-plan", help="SHA-256 from the reviewed preview.")
 
-    conv_msgs = sub.add_parser("conversation-messages", help="List messages inside a sub-account conversation thread.")
+    conv_msgs = sub.add_parser("conversation-messages", help="List messages inside a sub-account conversation thread (PII-lean by default; --full reveals body and subject).")
     conv_msgs.add_argument("--conversation-id", required=True)
     conv_msgs.add_argument("--limit", type=int, default=20)
     conv_msgs.add_argument("--last-message-id", help="Cursor message ID for loading older messages.")
+    conv_msgs.add_argument("--full", action="store_true", help="Include raw message body and subject (PII-full).")
 
     conv_up = sub.add_parser("conversation-update", help="Preview or apply updating a conversation's unread count or starred status.")
     conv_up.add_argument("--conversation-id", required=True)
@@ -1428,6 +1430,7 @@ def execute(args, client_factory=Client, backend_factory=BackendClient) -> dict:
                 location_name=probe.get("location_name"),
                 lanes_summary={
                     "lanes_passed": probe["lanes_passed"],
+                    "lanes_skipped": probe.get("lanes_skipped", 0),
                     "lanes_total": probe["lanes_total"],
                     "missing_scopes": probe["missing_scopes"],
                 },
@@ -1454,6 +1457,7 @@ def execute(args, client_factory=Client, backend_factory=BackendClient) -> dict:
                 location_name=probe.get("location_name"),
                 lanes_summary={
                     "lanes_passed": probe["lanes_passed"],
+                    "lanes_skipped": probe.get("lanes_skipped", 0),
                     "lanes_total": probe["lanes_total"],
                     "missing_scopes": probe["missing_scopes"],
                 },
@@ -2454,6 +2458,7 @@ def execute(args, client_factory=Client, backend_factory=BackendClient) -> dict:
             conversation_id=args.conversation_id,
             limit=args.limit,
             last_message_id=getattr(args, "last_message_id", None),
+            full=bool(getattr(args, "full", False)),
         )
     if args.command == "conversation-update":
         if args.starred and args.unstarred:
@@ -2856,7 +2861,7 @@ def execute(args, client_factory=Client, backend_factory=BackendClient) -> dict:
     if args.command == "voice-ai-agents":
         return list_voice_ai_agents(client)
     if args.command == "voice-ai-calls":
-        return list_voice_ai_calls(client, limit=args.limit)
+        return list_voice_ai_calls(client, limit=args.limit, page=getattr(args, "page", 1))
     if args.command == "conversation-ai-agents":
         return list_conversation_ai_agents(client)
     if args.command == "workflow-step-types":

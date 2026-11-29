@@ -443,6 +443,7 @@ def list_social_accounts(client: Client) -> dict[str, Any]:
         "location_id": loc_id,
         "count": len(rows),
         "accounts": rows,
+        "rate_limits": getattr(client, "last_rate_limits", {}),
     }
 
 
@@ -483,6 +484,7 @@ def list_social_posts(client: Client, limit: int = 25) -> dict[str, Any]:
         "location_id": loc_id,
         "count": len(rows),
         "posts": rows,
+        "rate_limits": getattr(client, "last_rate_limits", {}),
     }
 
 

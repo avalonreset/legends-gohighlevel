@@ -70,7 +70,7 @@ legends-gohighlevel workflow-validate --definition-json '{"name":"Welcome","step
 
 ## 4. PII-lean inspection and pagination rules
 
-By default, `contacts`, `contact-get`, `conversations`, `conversation-message-get`, `conversation-email-get`, `voice-ai-calls`, `form-submissions`, and `survey-submissions` omit personal names, email addresses, phone numbers, and message bodies so agents can inspect counts, tags, and metadata without leaking unnecessary customer PII into context:
+By default, `contacts`, `contact-get`, `conversations`, `conversation-messages`, `conversation-message-get`, `conversation-email-get`, `voice-ai-calls`, `form-submissions`, and `survey-submissions` omit personal names, email addresses, phone numbers, and message bodies/subjects so agents can inspect counts, tags, and metadata without leaking unnecessary customer PII into context:
 
 ```sh
 legends-gohighlevel contacts --limit 20
@@ -88,6 +88,7 @@ Pass `--full` ONLY when the task explicitly requires customer PII (contact detai
 
 ```sh
 legends-gohighlevel contact-get --contact-id CONTACT_ID --full
+legends-gohighlevel conversation-messages --conversation-id CONVERSATION_ID --full
 legends-gohighlevel form-submissions --form-id FORM_ID --full
 ```
 

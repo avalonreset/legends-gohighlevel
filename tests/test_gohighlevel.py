@@ -3770,5 +3770,615 @@ class V040ZeroFrictionSubaccountTests(unittest.TestCase):
             self.assertEqual(wiki_bytes, vault_bytes, f"vault/{mirrored} drifted from wiki/{mirrored}")
 
 
+class Stage4ABattleTestRegressionTests(unittest.TestCase):
+    def test_custom_value_and_delete_eventual_consistency_readback_retry(self) -> None:
+        from legends_gohighlevel.crm import (
+            apply_contact_delete_plan,
+            apply_custom_value_plan,
+            apply_opportunity_delete_plan,
+            make_contact_delete_plan,
+            make_custom_value_plan,
+            make_opportunity_delete_plan,
+        )
+
+        class LaggyClient:
+            def __init__(self) -> None:
+                self.location_id = "loc_lag_12345678"
+                self.auth_kind = "pit"
+                self.last_rate_limits = {"burst_remaining": 90, "daily_remaining": 199900}
+                self.cv_reads_after_write = 0
+                self.cv_mode = "initial"
+                self.contact_del_reads = 0
+                self.opp_del_reads = 0
+
+            def request(self, method: str, path: str, body: dict | None = None, query: dict | None = None, version: str = API_VERSION) -> dict:
+                if method == "GET" and path == f"/locations/{self.location_id}/customValues":
+                    if self.cv_mode == "initial":
+                        return {"customValues": []}
+                    self.cv_reads_after_write += 1
+                    if self.cv_mode == "created":
+                        if self.cv_reads_after_write < 3:
+                            return {"customValues": []}
+                        return {"customValues": [{"id": "cv_lag_12345678", "name": "canary", "fieldKey": "{{ custom_values.canary }}", "value": "val-1"}]}
+                    if self.cv_mode == "updated":
+                        if self.cv_reads_after_write < 3:
+                            return {"customValues": [{"id": "cv_lag_12345678", "name": "canary", "fieldKey": "{{ custom_values.canary }}", "value": "val-1"}]}
+                        return {"customValues": [{"id": "cv_lag_12345678", "name": "canary", "fieldKey": "{{ custom_values.canary }}", "value": "val-2"}]}
+                    if self.cv_mode == "deleted":
+                        if self.cv_reads_after_write < 3:
+                            return {"customValues": [{"id": "cv_lag_12345678", "name": "canary", "fieldKey": "{{ custom_values.canary }}", "value": "val-2"}]}
+                        return {"customValues": []}
+                    if self.cv_mode == "stuck_deleted":
+                        return {"customValues": [{"id": "cv_lag_12345678", "name": "canary", "fieldKey": "{{ custom_values.canary }}", "value": "val-2"}]}
+                if method == "POST" and path == f"/locations/{self.location_id}/customValues":
+                    self.cv_mode = "created"
+                    self.cv_reads_after_write = 0
+                    return {"customValue": {"id": "cv_lag_12345678", **(body or {})}}
+                if method == "PUT" and path == f"/locations/{self.location_id}/customValues/cv_lag_12345678":
+                    self.cv_mode = "updated"
+                    self.cv_reads_after_write = 0
+                    return {"customValue": {"id": "cv_lag_12345678", **(body or {})}}
+                if method == "DELETE" and path == f"/locations/{self.location_id}/customValues/cv_lag_12345678":
+                    self.cv_mode = "deleted" if self.cv_mode != "trigger_stuck" else "stuck_deleted"
+                    self.cv_reads_after_write = 0
+                    return {"succeeded": True}
+                if method == "GET" and path == "/contacts/cnt_lag_12345678":
+                    self.contact_del_reads += 1
+                    if self.contact_del_reads <= 2:
+                        return {"contact": {"id": "cnt_lag_12345678", "tags": []}}
+                    raise HighLevelError("HighLevel HTTP 404", status_code=404)
+                if method == "DELETE" and path == "/contacts/cnt_lag_12345678":
+                    return {"succeeded": True}
+                if method == "GET" and path == "/opportunities/opp_lag_12345678":
+                    self.opp_del_reads += 1
+                    if self.opp_del_reads <= 2:
+                        return {"opportunity": {"id": "opp_lag_12345678", "name": "Deal", "status": "open"}}
+                    raise HighLevelError("HighLevel HTTP 404", status_code=404)
+                if method == "DELETE" and path == "/opportunities/opp_lag_12345678":
+                    return {"succeeded": True}
+                raise AssertionError(f"Unexpected call: {method} {path}")
+
+        lag = LaggyClient()
+        # 1. Create succeeds on attempt 3 after 2 stale list reads
+        p_create = make_custom_value_plan(lag, name="canary", value="val-1")
+        r_create = apply_custom_value_plan(
+            lag,
+            p_create,
+            confirm_location=lag.location_id,
+            confirm_plan=p_create["sha256"],
+            readback_delays=[0, 0, 0, 0],
+        )
+        self.assertTrue(r_create["verified"])
+        self.assertEqual(lag.cv_reads_after_write, 3)
+        self.assertEqual(r_create["rate_limits"]["burst_remaining"], 90)
+
+        # 2. Update succeeds on attempt 3 after 2 stale list reads
+        p_upd = make_custom_value_plan(lag, name="canary", value="val-2")
+        r_upd = apply_custom_value_plan(
+            lag,
+            p_upd,
+            confirm_location=lag.location_id,
+            confirm_plan=p_upd["sha256"],
+            readback_delays=[0, 0, 0, 0],
+        )
+        self.assertTrue(r_upd["verified"])
+        self.assertEqual(r_upd["readback"]["value"], "val-2")
+        self.assertEqual(lag.cv_reads_after_write, 3)
+        self.assertIn("rate_limits", r_upd)
+
+        # 3. Delete succeeds on attempt 3 after 2 stale list reads
+        p_del = make_custom_value_plan(lag, name="canary", custom_value_id="cv_lag_12345678", delete=True)
+        r_del = apply_custom_value_plan(
+            lag,
+            p_del,
+            confirm_location=lag.location_id,
+            confirm_plan=p_del["sha256"],
+            readback_delays=[0, 0, 0, 0],
+        )
+        self.assertTrue(r_del["verified"])
+        self.assertEqual(lag.cv_reads_after_write, 3)
+        self.assertIn("rate_limits", r_del)
+
+        # 4. Exhausted retries still fail closed
+        lag.cv_mode = "trigger_stuck"
+        with self.assertRaises(HighLevelError) as ctx_stuck:
+            apply_custom_value_plan(
+                lag,
+                p_del,
+                confirm_location=lag.location_id,
+                confirm_plan=p_del["sha256"],
+                readback_delays=[0, 0],
+            )
+        self.assertIn("still present", str(ctx_stuck.exception))
+
+        # 5. Contact & Opportunity delete readbacks tolerate brief lag
+        cd_plan = make_contact_delete_plan(lag, contact_id="cnt_lag_12345678")
+        cd_res = apply_contact_delete_plan(
+            lag,
+            cd_plan,
+            confirm_location=lag.location_id,
+            confirm_plan=cd_plan["sha256"],
+            readback_delays=[0, 0, 0],
+        )
+        self.assertTrue(cd_res["verified"])
+
+        od_plan = make_opportunity_delete_plan(lag, opportunity_id="opp_lag_12345678")
+        od_res = apply_opportunity_delete_plan(
+            lag,
+            od_plan,
+            confirm_location=lag.location_id,
+            confirm_plan=od_plan["sha256"],
+            readback_delays=[0, 0, 0],
+        )
+        self.assertTrue(od_res["verified"])
+
+    def test_conversation_messages_pii_lean_default_vs_full(self) -> None:
+        class MsgClient:
+            location_id = "loc_msg_12345678"
+            auth_kind = "pit"
+            last_rate_limits = {}
+
+            def request(self, method: str, path: str, body=None, query=None, version=API_VERSION):
+                return {
+                    "messages": {
+                        "messages": [
+                            {
+                                "id": "msg_abc_12345678",
+                                "type": "TYPE_EMAIL",
+                                "direction": "inbound",
+                                "status": "delivered",
+                                "subject": "Secret Verification Code 999999",
+                                "body": "Here is your private JWT token eyJhbGciOi...",
+                                "dateAdded": "2026-11-29T10:00:00Z",
+                            }
+                        ],
+                        "lastMessageId": "msg_abc_12345678",
+                        "nextPage": False,
+                    }
+                }
+
+        fake = MsgClient()
+        lean = execute(
+            parser().parse_args(["conversation-messages", "--conversation-id", "conv_12345678"]),
+            client_factory=lambda: fake,
+        )
+        self.assertEqual(lean["pii_mode"], "lean")
+        self.assertEqual(lean["count"], 1)
+        m0 = lean["messages"][0]
+        self.assertNotIn("body", m0)
+        self.assertNotIn("subject", m0)
+        self.assertTrue(m0["hasBody"])
+        self.assertEqual(m0["bodyLength"], len("Here is your private JWT token eyJhbGciOi..."))
+
+        full = execute(
+            parser().parse_args(["conversation-messages", "--conversation-id", "conv_12345678", "--full"]),
+            client_factory=lambda: fake,
+        )
+        self.assertEqual(full["pii_mode"], "full")
+        self.assertEqual(full["messages"][0]["subject"], "Secret Verification Code 999999")
+        self.assertEqual(full["messages"][0]["body"], "Here is your private JWT token eyJhbGciOi...")
+
+    def test_opportunities_and_contacts_pagination_has_more_final_page(self) -> None:
+        class PagClient:
+            location_id = "loc_pag_12345678"
+            auth_kind = "pit"
+            last_rate_limits = {"burst_remaining": 95}
+
+            def __init__(self) -> None:
+                self.opp_resp: dict = {}
+                self.contact_resp: dict = {}
+
+            def request(self, method: str, path: str, body=None, query=None, version=API_VERSION):
+                if path == "/opportunities/search":
+                    return self.opp_resp
+                if path in {"/contacts/", "/contacts/search"}:
+                    return self.contact_resp
+                raise AssertionError(f"Unexpected {method} {path}")
+
+        pag = PagClient()
+        # GHL echoes BOTH startAfterId AND nextPageUrl on final page while nextPage is ""
+        pag.opp_resp = {
+            "opportunities": [{"id": f"opp_{i}", "name": f"Deal {i}", "status": "open"} for i in range(4)],
+            "meta": {
+                "total": 4,
+                "currentPage": 1,
+                "nextPage": "",
+                "nextPageUrl": "https://services.leadconnectorhq.com/opportunities/search?limit=5&startAfterId=opp_3",
+                "startAfter": 1700000000,
+                "startAfterId": "opp_3",
+            },
+        }
+        res_final = execute(parser().parse_args(["opportunities", "--limit", "5"]), client_factory=lambda: pag)
+        self.assertFalse(res_final["pagination"]["has_more"])
+
+        # Page 2 of 2 with limit=1, echoed nextPageUrl, and empty nextPage
+        pag.opp_resp = {
+            "opportunities": [{"id": "opp_2", "name": "Deal 2", "status": "open"}],
+            "meta": {
+                "total": 2,
+                "currentPage": 2,
+                "nextPage": "",
+                "nextPageUrl": "https://services.leadconnectorhq.com/opportunities/search?limit=1&page=2&startAfterId=opp_2",
+                "startAfter": 1700000001,
+                "startAfterId": "opp_2",
+            },
+        }
+        res_p2 = execute(parser().parse_args(["opportunities", "--page", "2", "--limit", "1"]), client_factory=lambda: pag)
+        self.assertFalse(res_p2["pagination"]["has_more"])
+
+        # Page 1 of 2 with nextPage=2 -> has_more True
+        pag.opp_resp = {
+            "opportunities": [{"id": "opp_1", "name": "Deal 1", "status": "open"}],
+            "meta": {
+                "total": 2,
+                "currentPage": 1,
+                "nextPage": 2,
+                "nextPageUrl": "https://services.leadconnectorhq.com/opportunities/search?limit=1&page=1&startAfterId=opp_1",
+                "startAfter": 1700000000,
+                "startAfterId": "opp_1",
+            },
+        }
+        res_p1 = execute(parser().parse_args(["opportunities", "--page", "1", "--limit", "1"]), client_factory=lambda: pag)
+        self.assertTrue(res_p1["pagination"]["has_more"])
+
+        # Fallback when nextPage key is absent from meta
+        pag.opp_resp = {
+            "opportunities": [{"id": "opp_1", "name": "Deal 1"}, {"id": "opp_2", "name": "Deal 2"}],
+            "meta": {"total": 2, "currentPage": 1, "startAfterId": "opp_2"},
+        }
+        res_exact = execute(parser().parse_args(["opportunities", "--limit", "2"]), client_factory=lambda: pag)
+        self.assertFalse(res_exact["pagination"]["has_more"])
+
+        # Contacts dual-cursor final short page (GHL still echoes nextPageUrl + nextPage: 2 + startAfterId)
+        pag.contact_resp = {
+            "contacts": [{"id": "cnt_1", "tags": []}],
+            "meta": {
+                "total": 124,
+                "nextPage": 2,
+                "nextPageUrl": "https://services.leadconnectorhq.com/contacts/?limit=5&startAfterId=cnt_1",
+                "startAfterId": "cnt_1",
+            },
+        }
+        c_get = execute(parser().parse_args(["contacts", "--limit", "5"]), client_factory=lambda: pag)
+        self.assertFalse(c_get["pagination"]["has_more"])
+
+        # Contacts POST /contacts/search final page where total == page * limit
+        pag.contact_resp = {
+            "contacts": [{"id": "cnt_1", "tags": []}, {"id": "cnt_2", "tags": []}],
+            "total": 2,
+        }
+        c_post = execute(parser().parse_args(["contacts", "--page", "1", "--limit", "2"]), client_factory=lambda: pag)
+        self.assertFalse(c_post["pagination"]["has_more"])
+
+    def test_objects_system_defined_standard_flag_and_type(self) -> None:
+        class ObjClient:
+            location_id = "loc_obj_12345678"
+            auth_kind = "pit"
+            last_rate_limits = {"burst_remaining": 90}
+
+            def request(self, method: str, path: str, body=None, query=None, version=API_VERSION):
+                return {
+                    "objects": [
+                        {"id": "obj_bus", "key": "business", "type": "SYSTEM_DEFINED", "labels": {"singular": "Company"}},
+                        {"id": "obj_opp", "key": "opportunity", "type": "SYSTEM_DEFINED", "labels": {"singular": "Opportunity"}},
+                        {"id": "obj_cnt", "key": "contact", "type": "SYSTEM_DEFINED", "labels": {"singular": "Contact"}},
+                        {"id": "obj_veh", "key": "custom_objects.vehicles", "type": "USER_DEFINED", "labels": {"singular": "Vehicle"}},
+                    ]
+                }
+
+        res = execute(parser().parse_args(["objects"]), client_factory=lambda: ObjClient())
+        by_key = {o["key"]: o for o in res["objects"]}
+        for std_key in ("business", "opportunity", "contact"):
+            self.assertTrue(by_key[std_key]["standard"])
+            self.assertEqual(by_key[std_key]["type"], "SYSTEM_DEFINED")
+        self.assertFalse(by_key["custom_objects.vehicles"]["standard"])
+        self.assertEqual(by_key["custom_objects.vehicles"]["type"], "USER_DEFINED")
+
+    def test_unknown_profile_raises_explicit_error_and_lists_available(self) -> None:
+        from legends_gohighlevel.api import load_subaccount_config
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_file = Path(tmp) / "config.json"
+            cfg_file.write_text(
+                json.dumps(
+                    {
+                        "default_profile": "alpha",
+                        "profiles": {
+                            "alpha": {"name": "Alpha", "location_id": "loc_alpha_123456", "pit": "pit-1234567890abcdef"},
+                            "beta": {"name": "Beta", "location_id": "loc_beta_1234567", "pit": "pit-abcdef1234567890"},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            pit_file = Path(tmp) / "gamma.txt"
+            pit_file.write_text("pit-us-valid-token-999999\n", encoding="utf-8")
+
+            with patch.dict(os.environ, {"GHL_CONFIG_FILE": str(cfg_file)}, clear=False):
+                os.environ.pop("GHL_PROFILE", None)
+                # Unknown explicit profile fails immediately with available profiles list
+                with self.assertRaises(HighLevelError) as ctx:
+                    load_subaccount_config(profile="nonexistent_profile_xyz")
+                self.assertIn("Unknown sub-account profile 'nonexistent_profile_xyz'", str(ctx.exception))
+                self.assertIn("alpha, beta", str(ctx.exception))
+
+                # Unknown GHL_PROFILE env var also fails explicitly
+                with patch.dict(os.environ, {"GHL_PROFILE": "missing_env_prof"}, clear=False):
+                    with self.assertRaises(HighLevelError) as ctx_env:
+                        load_subaccount_config()
+                    self.assertIn("Unknown sub-account profile 'missing_env_prof'", str(ctx_env.exception))
+
+                # subaccount-config without --profile works cleanly
+                cfg_ok = execute(parser().parse_args(["subaccount-config"]))
+                self.assertEqual(cfg_ok["selected_profile"], "alpha")
+
+                # subaccount-profile-set creating a brand new profile works cleanly
+                created = execute(
+                    parser().parse_args(
+                        [
+                            "subaccount-profile-set",
+                            "--profile-name",
+                            "gamma",
+                            "--location-id",
+                            "loc_gamma_123456",
+                            "--pit",
+                            f"@{pit_file}",
+                        ]
+                    )
+                )
+                self.assertEqual(created["profile"], "gamma")
+                self.assertIn("gamma", created["config"]["profiles"])
+
+    def test_get_errors_omit_failed_write_warning_while_writes_keep_it(self) -> None:
+        from legends_gohighlevel.api import BackendClient
+
+        client = Client(token="pit-valid-token-value-12345", location_id="loc_12345678")
+        http_400_get = urllib.error.HTTPError(
+            "https://services.leadconnectorhq.com/contacts/cnt_missing_1234",
+            400,
+            "Bad Request",
+            {},
+            io.BytesIO(b"{}"),
+        )
+        with patch.object(client.opener, "open", side_effect=http_400_get):
+            with self.assertRaises(HighLevelError) as ctx_get:
+                client.request("GET", "/contacts/cnt_missing_1234")
+        self.assertNotIn("A failed write may have reached the service.", str(ctx_get.exception))
+
+        with patch.object(client.opener, "open", side_effect=urllib.error.URLError("down")):
+            with self.assertRaises(HighLevelError) as ctx_get_conn:
+                client.request("GET", "/contacts/cnt_missing_1234")
+        self.assertNotIn("repeating a write", str(ctx_get_conn.exception))
+
+        http_400_post = urllib.error.HTTPError(
+            "https://services.leadconnectorhq.com/contacts/upsert",
+            400,
+            "Bad Request",
+            {},
+            io.BytesIO(b'{"message":"invalid"}'),
+        )
+        with patch.object(client.opener, "open", side_effect=http_400_post):
+            with self.assertRaises(HighLevelError) as ctx_post:
+                client.request("POST", "/contacts/upsert", body={"locationId": client.location_id})
+        self.assertIn("A failed write may have reached the service.", str(ctx_post.exception))
+
+        bclient = BackendClient(token_id="tok-valid-backend-token-12345", company_id="cmp_12345678")
+        b_err_get = urllib.error.HTTPError(
+            "https://backend.leadconnectorhq.com/locations/search",
+            400,
+            "Bad Request",
+            {},
+            io.BytesIO(b"{}"),
+        )
+        with patch.object(bclient.opener, "open", side_effect=b_err_get):
+            with self.assertRaises(HighLevelError) as ctx_bget:
+                bclient.request("GET", "/locations/search")
+        self.assertNotIn("A failed write may have reached the service.", str(ctx_bget.exception))
+
+        with patch.object(bclient.opener, "open", side_effect=urllib.error.URLError("down")):
+            with self.assertRaises(HighLevelError) as ctx_bget_conn:
+                bclient.request("GET", "/locations/search")
+        self.assertNotIn("repeating a write", str(ctx_bget_conn.exception))
+
+        b_err_put = urllib.error.HTTPError(
+            "https://backend.leadconnectorhq.com/locations/loc_12345678",
+            400,
+            "Bad Request",
+            {},
+            io.BytesIO(b"{}"),
+        )
+        with patch.object(bclient.opener, "open", side_effect=b_err_put):
+            with self.assertRaises(HighLevelError) as ctx_bput:
+                bclient.request("PUT", "/locations/loc_12345678", body={"name": "Test"})
+        self.assertIn("A failed write may have reached the service.", str(ctx_bput.exception))
+
+    def test_subaccount_update_and_rebrand_pit_warnings_and_lowercase_url_hostname(self) -> None:
+        from legends_gohighlevel.crm import make_subaccount_rebrand_plan, make_subaccount_update_plan
+
+        class RebrandClient:
+            def __init__(self, auth_kind: str = "pit") -> None:
+                self.location_id = "loc_reb_12345678"
+                self.auth_kind = auth_kind
+                self.last_rate_limits = {"burst_remaining": 95}
+
+            def request(self, method: str, path: str, body=None, query=None, version=API_VERSION):
+                if path == f"/locations/{self.location_id}":
+                    return {
+                        "location": {
+                            "id": self.location_id,
+                            "name": "Rankenstein HQ",
+                            "website": "https://rankenstein.pro",
+                            "logoUrl": "https://cdn.rankenstein.pro/BrandLogo.png",
+                        }
+                    }
+                if path == f"/locations/{self.location_id}/customValues":
+                    return {
+                        "customValues": [
+                            {"id": "cv_12345678", "name": "Booking Link", "fieldKey": "{{ custom_values.booking }}", "value": "https://rankenstein.pro/BookNow"},
+                            {"id": "cv_22345678", "name": "Brand Name", "fieldKey": "{{ custom_values.brand }}", "value": "Rankenstein Pro"},
+                        ]
+                    }
+                if path == "/links/":
+                    return {"links": [{"id": "lnk_12345678", "name": "Rankenstein CTA", "redirectTo": "https://rankenstein.pro/OfferPage"}]}
+                if path == "/calendars/":
+                    return {"calendars": []}
+                raise AssertionError(f"Unexpected {method} {path}")
+
+        pit_cli = RebrandClient(auth_kind="pit")
+        su_plan = make_subaccount_update_plan(pit_cli, name="Canary Brand")
+        self.assertIn("warnings", su_plan)
+        self.assertTrue(any("locations.write" in w and "403" in w for w in su_plan["warnings"]))
+
+        reb_plan = make_subaccount_rebrand_plan(
+            pit_cli,
+            name="Canary Brand",
+            replace_pairs=[("Rankenstein", "CanaryBrand")],
+        )
+        self.assertIn("warnings", reb_plan)
+        self.assertTrue(any("locations.write" in w and "location-rebrand" in w for w in reb_plan["warnings"]))
+        self.assertEqual(reb_plan["business_profile_update"]["after"]["website"], "https://canarybrand.pro")
+        self.assertEqual(reb_plan["business_profile_update"]["after"]["logoUrl"], "https://cdn.canarybrand.pro/BrandLogo.png")
+        cv_by_name = {m["name"]: m["after_value"] for m in reb_plan["custom_value_mutations"]}
+        self.assertEqual(cv_by_name["Booking Link"], "https://canarybrand.pro/BookNow")
+        self.assertEqual(cv_by_name["Brand Name"], "CanaryBrand Pro")
+        self.assertEqual(reb_plan["trigger_link_mutations"][0]["after_redirect_to"], "https://canarybrand.pro/OfferPage")
+
+        bearer_cli = RebrandClient(auth_kind="bearer")
+        self.assertNotIn("warnings", make_subaccount_update_plan(bearer_cli, name="Canary Brand"))
+
+    def test_ux_polish_rate_limits_voice_pagination_contact_before_calendar_slots_doctor_skipped_and_hints(self) -> None:
+        from legends_gohighlevel.crm import (
+            apply_contact_note_plan,
+            apply_contact_tag_plan,
+            apply_contact_upsert_plan,
+            apply_opportunity_update_plan,
+            apply_tag_plan,
+            inspect_profiles_matrix,
+            list_calendar_free_slots,
+            list_voice_ai_calls,
+            make_contact_note_plan,
+            make_contact_tag_plan,
+            make_contact_upsert_plan,
+            make_invoice_send_plan,
+            make_invoice_void_plan,
+            make_opportunity_update_plan,
+            make_tag_plan,
+            probe_live_lanes,
+        )
+        from legends_gohighlevel.social import list_social_accounts, list_social_posts
+
+        fake = V040ZeroFrictionSubaccountTests()._make_v040_client()
+
+        # #8: rate_limits on social-accounts, social-posts, profiles-matrix, and older CRM apply handlers
+        sa = list_social_accounts(fake)
+        self.assertEqual(sa["rate_limits"]["burst_remaining"], 98)
+
+        class SocialPostsFake:
+            location_id = "loc_soc_12345678"
+            last_rate_limits = {"burst_remaining": 97}
+
+            def request(self, method, path, body=None, query=None, version=API_VERSION):
+                return {"results": {"posts": []}}
+
+        sp = list_social_posts(SocialPostsFake())
+        self.assertEqual(sp["rate_limits"]["burst_remaining"], 97)
+
+        mat = inspect_profiles_matrix(profiles=["alpha"], client_factory=lambda profile=None: fake)
+        self.assertEqual(mat["profiles"][0]["rate_limits"]["burst_remaining"], 98)
+
+        # #9: voice-ai-calls --page and pagination block
+        class VoiceFake:
+            location_id = "loc_vai_12345678"
+            last_rate_limits = {"burst_remaining": 96}
+            seen_query = None
+
+            def request(self, method, path, body=None, query=None, version=API_VERSION):
+                self.seen_query = query
+                return {"callLogs": [{"id": f"call_{i}", "status": "completed"} for i in range(10)], "totalRecords": 25}
+
+        vf = VoiceFake()
+        vcalls = execute(parser().parse_args(["voice-ai-calls", "--page", "2", "--limit", "10"]), client_factory=lambda: vf)
+        self.assertEqual(vf.seen_query["page"], 2)
+        self.assertEqual(vcalls["pagination"], {"style": "page", "page": 2, "limit": 10, "total": 25, "has_more": True})
+        vcalls_last = list_voice_ai_calls(vf, limit=10, page=3)
+        self.assertFalse(vcalls_last["pagination"]["has_more"])
+
+        # #10: contact-upsert --contact-id preview includes PII-lean before snapshot + changed fields
+        cu_plan = make_contact_upsert_plan(fake, contact_id="cnt_12345678", company_name="Canary Updated")
+        self.assertIn("before", cu_plan)
+        self.assertEqual(cu_plan["before"]["id"], "cnt_12345678")
+        self.assertEqual(cu_plan["before"]["companyName"], "Acme LLC")
+        self.assertNotIn("email", cu_plan["before"])
+        self.assertNotIn("phone", cu_plan["before"])
+        cu_app = apply_contact_upsert_plan(fake, cu_plan, confirm_location=fake.location_id, confirm_plan=cu_plan["sha256"])
+        self.assertIn("rate_limits", cu_app)
+
+        # #8 continued: rate_limits on tag, contact-tag, contact-note, opportunity-update apply
+        t_plan = make_tag_plan(fake, name="vip")
+        t_app = apply_tag_plan(fake, t_plan, confirm_location=fake.location_id, confirm_plan=t_plan["sha256"])
+        self.assertIn("rate_limits", t_app)
+
+        orig_req = fake.request
+        def _req_with_notes_tags(method, path, body=None, query=None, version=API_VERSION):
+            if method == "POST" and path.endswith("/tags"):
+                fake.contacts["cnt_12345678"]["tags"] = list(set(fake.contacts["cnt_12345678"]["tags"] + (body or {}).get("tags", [])))
+                return {"tags": fake.contacts["cnt_12345678"]["tags"]}
+            if method == "POST" and path.endswith("/notes"):
+                return {"note": {"id": "note_new_123456", "body": (body or {}).get("body")}}
+            return orig_req(method, path, body=body, query=query, version=version)
+
+        fake.request = _req_with_notes_tags
+        ct_plan = make_contact_tag_plan(fake, contact_id="cnt_12345678", tags=["stage4a"])
+        ct_app = apply_contact_tag_plan(fake, ct_plan, confirm_location=fake.location_id, confirm_plan=ct_plan["sha256"], readback_delays=[0])
+        self.assertIn("rate_limits", ct_app)
+
+        cn_plan = make_contact_note_plan(fake, contact_id="cnt_12345678", body="Note check")
+        cn_app = apply_contact_note_plan(fake, cn_plan, confirm_location=fake.location_id, confirm_plan=cn_plan["sha256"])
+        self.assertIn("rate_limits", cn_app)
+
+        ou_plan = make_opportunity_update_plan(fake, opportunity_id="opp_12345678", monetary_value=3000.0)
+        ou_app = apply_opportunity_update_plan(fake, ou_plan, confirm_location=fake.location_id, confirm_plan=ou_plan["sha256"], readback_delays=[0])
+        self.assertIn("rate_limits", ou_app)
+
+        # #11: calendar-slots validates start_ms <= end_ms locally before any network call
+        fake.calls.clear()
+        with self.assertRaises(HighLevelError) as ctx_slots:
+            list_calendar_free_slots(fake, calendar_id="cal_12345678", start_date="2026-12-10", end_date="2026-12-01")
+        self.assertIn("must not be after", str(ctx_slots.exception))
+        self.assertEqual(fake.calls, [])
+
+        # #12: doctor --live --all-lanes tracks lanes_skipped separately from lanes_passed
+        fake_no_cal = V040ZeroFrictionSubaccountTests()._make_v040_client()
+        fake_no_cal.calendars = []
+        probe = probe_live_lanes(fake_no_cal, all_lanes=True)
+        self.assertTrue(probe["ok"])
+        self.assertEqual(probe["lanes_skipped"], 1)
+        self.assertEqual(probe["lanes_passed"], probe["lanes_total"] - 1)
+        cal_ev_lane = next(l for l in probe["lanes"] if l["lane"] == "calendar_events")
+        self.assertTrue(cal_ev_lane.get("skipped"))
+
+        # #14: invoice-send / invoice-void preview surfaces 24-hex ObjectId hint on HTTP 500
+        fake_inv = V040ZeroFrictionSubaccountTests()._make_v040_client()
+        fake_inv.fail_paths[("GET", "/invoices/syntheticInv12345")] = HighLevelError("HighLevel HTTP 500 (Internal server error)", status_code=500)
+        with self.assertRaises(HighLevelError) as ctx_isend:
+            make_invoice_send_plan(fake_inv, invoice_id="syntheticInv12345")
+        self.assertIn("24-character hex", str(ctx_isend.exception))
+        with self.assertRaises(HighLevelError) as ctx_ivoid:
+            make_invoice_void_plan(fake_inv, invoice_id="syntheticInv12345")
+        self.assertIn("24-character hex", str(ctx_ivoid.exception))
+
+        # #15: contact-get on bare HTTP 400 surfaces clear not-found/invalid-ID detail
+        fake_cnt = V040ZeroFrictionSubaccountTests()._make_v040_client()
+        fake_cnt.fail_paths[("GET", "/contacts/ZZZZZZZZZZZZZZZZ9999")] = HighLevelError(
+            "HighLevel HTTP 400; inspect token scopes, location ID, or service status. No automatic retry.",
+            status_code=400,
+            error_kind="validation_error",
+        )
+        with self.assertRaises(HighLevelError) as ctx_cget:
+            execute(parser().parse_args(["contact-get", "--contact-id", "ZZZZZZZZZZZZZZZZ9999"]), client_factory=lambda: fake_cnt)
+        self.assertIn("not found or invalid contact ID", str(ctx_cget.exception))
+        self.assertNotIn("A failed write may have reached the service.", str(ctx_cget.exception))
+
+
 if __name__ == "__main__":
     unittest.main()

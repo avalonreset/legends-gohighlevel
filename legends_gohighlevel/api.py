@@ -471,9 +471,14 @@ def load_subaccount_config(profile: str | None = None) -> dict[str, Any]:
     file_cfg = _read_safe_json_dict(cfg_path)
 
     raw_profiles = file_cfg.get("profiles") if isinstance(file_cfg.get("profiles"), dict) else {}
+    explicit_requested = (profile or "").strip() or (os.environ.get("GHL_PROFILE") or "").strip()
+    if explicit_requested and explicit_requested not in raw_profiles:
+        available = ", ".join(sorted(raw_profiles)) or "none"
+        raise HighLevelError(
+            f"Unknown sub-account profile '{explicit_requested}'. Available profiles: {available}."
+        )
     selected_profile = (
-        profile
-        or os.environ.get("GHL_PROFILE")
+        explicit_requested
         or file_cfg.get("default_profile")
         or ("default" if "default" in raw_profiles else (next(iter(raw_profiles)) if raw_profiles else "default"))
     )
@@ -490,7 +495,7 @@ def load_subaccount_config(profile: str | None = None) -> dict[str, Any]:
     file_tok = str(prof_entry.get("pit") or prof_entry.get("token") or file_cfg.get("pit") or file_cfg.get("token") or "").strip()
     file_loc = str(prof_entry.get("location_id") or file_cfg.get("location_id") or "").strip()
 
-    explicit_profile = bool(profile and profile in raw_profiles)
+    explicit_profile = bool((profile or "").strip() and (profile or "").strip() in raw_profiles)
     env_override = False
     if explicit_profile and file_tok and file_loc:
         resolved_tok = file_tok
@@ -1038,18 +1043,21 @@ class Client:
             except Exception:
                 pass
             err_hint, error_code, error_kind = self._classify_http_error(exc.code, err_raw)
+            write_note = " A failed write may have reached the service." if method != "GET" else ""
             raise HighLevelError(
                 f"HighLevel HTTP {exc.code}{err_hint}; inspect token scopes, location ID, or service status. "
-                "No automatic retry. A failed write may have reached the service.",
+                f"No automatic retry.{write_note}",
                 status_code=exc.code,
                 error_code=error_code,
                 error_kind=error_kind,
             ) from None
         except (urllib.error.URLError, TimeoutError, OSError):
-            raise HighLevelError(
-                "HighLevel connection failed. No automatic retry; inspect remote "
-                "state before repeating a write."
-            ) from None
+            conn_msg = (
+                "HighLevel connection failed. No automatic retry."
+                if method == "GET"
+                else "HighLevel connection failed. No automatic retry; inspect remote state before repeating a write."
+            )
+            raise HighLevelError(conn_msg) from None
         except (ValueError, UnicodeError):
             raise HighLevelError("Invalid HighLevel JSON response.") from None
 
@@ -1192,15 +1200,18 @@ class BackendClient:
                         err_hint = " (duplicate/email conflict)"
                 except Exception:
                     pass
+            write_note = " A failed write may have reached the service." if method != "GET" else ""
             raise HighLevelError(
                 f"HighLevel backend HTTP {exc.code}{err_hint} on {method} {path}; inspect worker token-id, "
-                "companyId, or payload schema. No automatic retry."
+                f"companyId, or payload schema. No automatic retry.{write_note}"
             ) from None
         except (urllib.error.URLError, TimeoutError, OSError):
-            raise HighLevelError(
-                "HighLevel backend connection failed. No automatic retry; inspect remote "
-                "state before repeating a write."
-            ) from None
+            conn_msg = (
+                "HighLevel backend connection failed. No automatic retry."
+                if method == "GET"
+                else "HighLevel backend connection failed. No automatic retry; inspect remote state before repeating a write."
+            )
+            raise HighLevelError(conn_msg) from None
         except (ValueError, UnicodeError):
             raise HighLevelError("Invalid HighLevel backend JSON response.") from None
 
