@@ -23,9 +23,13 @@ API_VERSION = "2021-07-28"
 API_VERSION_2021_04 = "2021-04-15"
 API_VERSION_V3 = "v3"
 ID_RE = re.compile(r"[A-Za-z0-9_-]{8,64}\Z")
-OBJECT_KEY_RE = re.compile(r"[A-Za-z0-9._-]{2,80}\Z")
-SSH_TARGET_RE = re.compile(r"[A-Za-z0-9._-]+@[A-Za-z0-9._-]+\Z")
-CONTAINER_RE = re.compile(r"[A-Za-z0-9._-]{2,80}\Z")
+_SAFE_DOT_KEY = r"[A-Za-z0-9](?:[A-Za-z0-9_-]|\.(?!\.)){0,78}[A-Za-z0-9]"
+_SAFE_DOT_DOMAIN = r"[A-Za-z0-9](?:[A-Za-z0-9_-]|\.(?!\.)){0,118}[A-Za-z0-9]"
+_SAFE_DOT_USER = r"[A-Za-z0-9](?:(?:[A-Za-z0-9_-]|\.(?!\.)){0,62}[A-Za-z0-9])?"
+_SAFE_DOT_HOST = r"[A-Za-z0-9](?:(?:[A-Za-z0-9_-]|\.(?!\.)){0,251}[A-Za-z0-9])?"
+OBJECT_KEY_RE = re.compile(_SAFE_DOT_KEY + r"\Z")
+SSH_TARGET_RE = re.compile(rf"{_SAFE_DOT_USER}@{_SAFE_DOT_HOST}\Z")
+CONTAINER_RE = re.compile(_SAFE_DOT_KEY + r"\Z")
 
 ALLOWED_PATHS = (
     re.compile(r"/locations/[A-Za-z0-9_-]{8,64}\Z"),
@@ -71,11 +75,11 @@ ALLOWED_PATHS = (
     re.compile(r"/funnels/page(?:/count)?\Z"),
     re.compile(r"/funnels/lookup/redirect/list\Z"),
     re.compile(r"/objects/\Z"),
-    re.compile(r"/objects/[A-Za-z0-9._-]{2,80}\Z"),
-    re.compile(r"/objects/[A-Za-z0-9._-]{2,80}/records/search\Z"),
-    re.compile(r"/objects/[A-Za-z0-9._-]{2,80}/records(?:/[A-Za-z0-9_-]{8,64})?\Z"),
+    re.compile(rf"/objects/{_SAFE_DOT_KEY}\Z"),
+    re.compile(rf"/objects/{_SAFE_DOT_KEY}/records/search\Z"),
+    re.compile(rf"/objects/{_SAFE_DOT_KEY}/records(?:/[A-Za-z0-9_-]{{8,64}})?\Z"),
     re.compile(r"/associations/\Z"),
-    re.compile(r"/associations/objectKey/[A-Za-z0-9._-]{2,80}\Z"),
+    re.compile(rf"/associations/objectKey/{_SAFE_DOT_KEY}\Z"),
     re.compile(r"/associations/relations(?:/[A-Za-z0-9_-]{8,64})?\Z"),
     re.compile(r"/voice-ai/agents(?:/[A-Za-z0-9_-]{8,64})?\Z"),
     re.compile(r"/voice-ai/dashboard/call-logs(?:/[A-Za-z0-9_-]{8,64})?\Z"),
@@ -142,7 +146,10 @@ ALLOWED_BACKEND_PATHS = (
     re.compile(r"/email-isv/onload\Z"),
     re.compile(r"/email-isv/Setting/feature/company/[A-Za-z0-9_-]{8,64}\Z"),
     re.compile(r"/email-isv/Setting/feature/location/[A-Za-z0-9_-]{8,64}\Z"),
-    re.compile(r"/email-isv/feature/domain(?:/(?:list|verify|set-default|v2/add-domain|[A-Za-z0-9._-]{2,120}|set-default-headers/[A-Za-z0-9._-]{2,120}|unset-default-headers/[A-Za-z0-9._-]{2,120}))?\Z"),
+    re.compile(
+        rf"/email-isv/feature/domain(?:/(?:list|verify|set-default|v2/add-domain|{_SAFE_DOT_DOMAIN}"
+        rf"|set-default-headers/{_SAFE_DOT_DOMAIN}|unset-default-headers/{_SAFE_DOT_DOMAIN}))?\Z"
+    ),
     re.compile(r"/email-isv/provider/mailgun(?:/(?:locations|domains|forwarding-address-settings|reply-address-settings))?\Z"),
     re.compile(r"/conversations/providers/mailgun(?:/(?:fetch|fetch/domain|validations))?\Z"),
     re.compile(r"/conversations/providers/twilio(?:/(?:fetch|setup/subaccount))?\Z"),
@@ -192,7 +199,10 @@ ALLOWED_BACKEND_WRITE_PATHS = (
     re.compile(r"/reporting/dashboards/[A-Za-z0-9_-]{8,64}/duplicate\Z"),
     re.compile(r"/email-isv/Setting/feature/company/[A-Za-z0-9_-]{8,64}\Z"),
     re.compile(r"/email-isv/Setting/feature/location/[A-Za-z0-9_-]{8,64}\Z"),
-    re.compile(r"/email-isv/feature/domain(?:/(?:verify|set-default|v2/add-domain|[A-Za-z0-9._-]{2,120}|set-default-headers/[A-Za-z0-9._-]{2,120}|unset-default-headers/[A-Za-z0-9._-]{2,120}))?\Z"),
+    re.compile(
+        rf"/email-isv/feature/domain(?:/(?:verify|set-default|v2/add-domain|{_SAFE_DOT_DOMAIN}"
+        rf"|set-default-headers/{_SAFE_DOT_DOMAIN}|unset-default-headers/{_SAFE_DOT_DOMAIN}))?\Z"
+    ),
     re.compile(r"/email-isv/provider/mailgun(?:/(?:locations|domains|forwarding-address-settings|reply-address-settings))?\Z"),
     re.compile(r"/conversations/providers/mailgun(?:/validations)?\Z"),
     re.compile(r"/conversations/providers/twilio/setup/subaccount\Z"),
@@ -227,8 +237,8 @@ ALLOWED_CLIENT_WRITE_PATHS = (
     re.compile(r"/conversations/[A-Za-z0-9_-]{8,64}\Z"),
     re.compile(r"/conversations/messages\Z"),
     re.compile(r"/links/(?:[A-Za-z0-9_-]{8,64})?\Z"),
-    re.compile(r"/objects/[A-Za-z0-9._-]{2,80}/records/search\Z"),
-    re.compile(r"/objects/[A-Za-z0-9._-]{2,80}/records(?:/[A-Za-z0-9_-]{8,64})?\Z"),
+    re.compile(rf"/objects/{_SAFE_DOT_KEY}/records/search\Z"),
+    re.compile(rf"/objects/{_SAFE_DOT_KEY}/records(?:/[A-Za-z0-9_-]{{8,64}})?\Z"),
     re.compile(r"/associations/relations(?:/[A-Za-z0-9_-]{8,64})?\Z"),
     re.compile(r"/products/(?:[A-Za-z0-9_-]{8,64})?\Z"),
     re.compile(r"/invoices/(?:[A-Za-z0-9_-]{8,64}(?:/(?:send|void))?)?\Z"),
@@ -247,10 +257,10 @@ _SECRET_PATTERNS = (
     re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"),
     re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._-]{8,}"),
 )
-_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,24}\b")
 _PHONE_PATTERNS = (
     re.compile(r"(?<!\w)\+\d{10,15}(?!\w)"),
-    re.compile(r"(?<!\w)(?:\+?\d{1,3}[\s.-])?(?:\(\d{3}\)|\d{3})[\s.-]\d{3}[\s.-]\d{4}(?!\w)"),
+    re.compile(r"(?<!\w)(?:\+?\d{1,3}[\s.-])?(?:\(\d{3}\)[\s.-]?|\d{3}[\s.-])\d{3}[\s.-]\d{4}(?!\w)"),
 )
 
 _WORKER_INDEXEDDB_SCRIPT = r"""
@@ -346,7 +356,9 @@ def scrub_secrets(text: str) -> str:
 
 def scrub_pii(text: str) -> str:
     """Redact reflected email addresses and phone numbers from provider error messages."""
-    cleaned = _EMAIL_RE.sub("[REDACTED_EMAIL]", str(text or ""))
+    cleaned = str(text or "")
+    if "@" in cleaned:
+        cleaned = _EMAIL_RE.sub("[REDACTED_EMAIL]", cleaned)
     for pat in _PHONE_PATTERNS:
         cleaned = pat.sub("[REDACTED_PHONE]", cleaned)
     return cleaned
@@ -412,12 +424,19 @@ def _safe_write_text(
     tmp_path = expanded.with_name(f".{expanded.name}.tmp.{os.getpid()}")
     _reject_symlink_chain(tmp_path)
     try:
-        tmp_path.write_text(content, encoding="utf-8")
         if mode is not None:
+            flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+            if hasattr(os, "O_NOFOLLOW"):
+                flags |= os.O_NOFOLLOW
+            fd = os.open(tmp_path, flags, mode)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(content)
             try:
                 os.chmod(tmp_path, mode)
             except OSError:
                 pass
+        else:
+            tmp_path.write_text(content, encoding="utf-8")
         tmp_path.replace(expanded)
         if mode is not None:
             try:
@@ -466,12 +485,17 @@ def _read_safe_json_dict(cfg_path: Path) -> dict[str, Any]:
         return {}
 
 
-def load_subaccount_config(profile: str | None = None) -> dict[str, Any]:
+def load_subaccount_config(
+    profile: str | None = None,
+    *,
+    _ignore_env_profile: bool = False,
+) -> dict[str, Any]:
     cfg_path = subaccount_config_path()
     file_cfg = _read_safe_json_dict(cfg_path)
 
     raw_profiles = file_cfg.get("profiles") if isinstance(file_cfg.get("profiles"), dict) else {}
-    explicit_requested = (profile or "").strip() or (os.environ.get("GHL_PROFILE") or "").strip()
+    env_profile = "" if _ignore_env_profile else (os.environ.get("GHL_PROFILE") or "").strip()
+    explicit_requested = (profile or "").strip() or env_profile
     if explicit_requested and explicit_requested not in raw_profiles:
         available = ", ".join(sorted(raw_profiles)) or "none"
         raise HighLevelError(
@@ -482,7 +506,8 @@ def load_subaccount_config(profile: str | None = None) -> dict[str, Any]:
         or file_cfg.get("default_profile")
         or ("default" if "default" in raw_profiles else (next(iter(raw_profiles)) if raw_profiles else "default"))
     )
-    prof_entry = raw_profiles.get(selected_profile) if isinstance(raw_profiles.get(selected_profile), dict) else {}
+    has_named_entry = bool(selected_profile and isinstance(raw_profiles.get(selected_profile), dict))
+    prof_entry = raw_profiles.get(selected_profile) if has_named_entry else {}
 
     env_tok = os.environ.get("GHL_PIT") or os.environ.get("GHL_ACCESS_TOKEN") or ""
     env_loc = os.environ.get("GHL_LOCATION_ID") or ""
@@ -492,12 +517,26 @@ def load_subaccount_config(profile: str | None = None) -> dict[str, Any]:
         if (os.environ.get(name) or "").strip()
     ]
 
-    file_tok = str(prof_entry.get("pit") or prof_entry.get("token") or file_cfg.get("pit") or file_cfg.get("token") or "").strip()
-    file_loc = str(prof_entry.get("location_id") or file_cfg.get("location_id") or "").strip()
+    if has_named_entry:
+        file_tok = str(prof_entry.get("pit") or prof_entry.get("token") or "").strip()
+        file_loc = str(prof_entry.get("location_id") or "").strip()
+    else:
+        file_tok = str(file_cfg.get("pit") or file_cfg.get("token") or "").strip()
+        file_loc = str(file_cfg.get("location_id") or "").strip()
 
-    explicit_profile = bool((profile or "").strip() and (profile or "").strip() in raw_profiles)
+    explicit_profile = bool(explicit_requested and explicit_requested in raw_profiles)
     env_override = False
-    if explicit_profile and file_tok and file_loc:
+    if explicit_profile:
+        missing_fields = [
+            label
+            for label, val in (("pit", file_tok), ("location_id", file_loc))
+            if not val
+        ]
+        if missing_fields:
+            raise HighLevelError(
+                f"Sub-account profile '{selected_profile}' in {cfg_path} is incomplete "
+                f"(missing {', '.join(missing_fields)}); re-save it with subaccount-profile-set."
+            )
         resolved_tok = file_tok
         resolved_loc = file_loc
         source = f"config:{cfg_path}#{selected_profile}"
@@ -584,16 +623,10 @@ def _read_raw_subaccount_config() -> tuple[Path, dict[str, Any]]:
 
 
 def _write_raw_subaccount_config(cfg_path: Path, file_cfg: dict[str, Any]) -> None:
-    _reject_symlink_chain(cfg_path)
-    cfg_path.parent.mkdir(parents=True, exist_ok=True)
     payload = json.dumps(file_cfg, indent=2) + "\n"
     if len(payload.encode("utf-8")) > MAX_CONFIG_BYTES:
         raise HighLevelError("Configuration payload exceeds 1 MB size limit.")
-    cfg_path.write_text(payload, encoding="utf-8")
-    try:
-        os.chmod(cfg_path, 0o600)
-    except OSError:
-        pass
+    _safe_write_text(cfg_path, payload, overwrite=True, mode=0o600)
 
 
 def save_subaccount_profile(
@@ -672,14 +705,19 @@ def delete_subaccount_profile(*, profile: str) -> dict[str, Any]:
         raise HighLevelError(f"Profile '{prof_name}' not found in {cfg_path}.")
     profiles.pop(prof_name, None)
     file_cfg["profiles"] = profiles
-    if file_cfg.get("default_profile") == prof_name:
+    if file_cfg.get("default_profile") == prof_name or not profiles:
         next_default = next(iter(profiles), None)
         file_cfg["default_profile"] = next_default
         if next_default and isinstance(profiles.get(next_default), dict):
             file_cfg["location_id"] = profiles[next_default].get("location_id")
             file_cfg["pit"] = profiles[next_default].get("pit") or profiles[next_default].get("token")
+            file_cfg.pop("token", None)
+        else:
+            file_cfg.pop("location_id", None)
+            file_cfg.pop("pit", None)
+            file_cfg.pop("token", None)
     _write_raw_subaccount_config(cfg_path, file_cfg)
-    summary = load_subaccount_config()
+    summary = load_subaccount_config(_ignore_env_profile=True)
     summary.pop("_resolved_token", None)
     return {
         "mode": "applied",

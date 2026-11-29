@@ -8,6 +8,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from unittest.mock import patch
 import urllib.error
 
@@ -3705,8 +3706,8 @@ class V040ZeroFrictionSubaccountTests(unittest.TestCase):
         ic_app = execute(parser().parse_args(["invoice-create", "--invoice-json", '{"name":"Test Invoice","currency":"USD"}', "--apply", "--confirm-location", fake.location_id, "--confirm-plan", ic_prev["plan"]["sha256"]]), client_factory=lambda: fake)
         self.assertTrue(ic_app["verified"])
 
-        is_prev = execute(parser().parse_args(["invoice-send", "--invoice-id", "inv_12345678"]), client_factory=lambda: fake)
-        is_app = execute(parser().parse_args(["invoice-send", "--invoice-id", "inv_12345678", "--apply", "--confirm-location", fake.location_id, "--confirm-plan", is_prev["plan"]["sha256"]]), client_factory=lambda: fake)
+        is_prev = execute(parser().parse_args(["invoice-send", "--invoice-id", "inv_12345678", "--user-id", "usr_12345678"]), client_factory=lambda: fake)
+        is_app = execute(parser().parse_args(["invoice-send", "--invoice-id", "inv_12345678", "--user-id", "usr_12345678", "--apply", "--confirm-location", fake.location_id, "--confirm-plan", is_prev["plan"]["sha256"]]), client_factory=lambda: fake)
         self.assertTrue(is_app["verified"])
         self.assertEqual(is_app["readback"]["status"], "sent")
 
@@ -3764,10 +3765,26 @@ class V040ZeroFrictionSubaccountTests(unittest.TestCase):
             v_file = pack_path.parent / "vault" / f_entry["path"]
             self.assertTrue(v_file.is_file())
             self.assertEqual(hashlib.sha256(v_file.read_bytes()).hexdigest(), f_entry["sha256"])
-        for mirrored in ("authentication.md", "crm-operations.md", "troubleshooting.md"):
-            wiki_bytes = (Path(res["root"]) / "wiki" / mirrored).read_bytes()
-            vault_bytes = (pack_path.parent / "vault" / mirrored).read_bytes()
-            self.assertEqual(wiki_bytes, vault_bytes, f"vault/{mirrored} drifted from wiki/{mirrored}")
+        root_dir = Path(res["root"])
+        vault_dir = pack_path.parent / "vault"
+        mirrored_pairs = [
+            (root_dir / "wiki" / "agency-governance.md", vault_dir / "agency-governance.md"),
+            (root_dir / "wiki" / "authentication.md", vault_dir / "authentication.md"),
+            (root_dir / "wiki" / "crm-operations.md", vault_dir / "crm-operations.md"),
+            (root_dir / "wiki" / "email-and-deliverability.md", vault_dir / "email-and-deliverability.md"),
+            (root_dir / "wiki" / "internal-backend-and-dashboards.md", vault_dir / "internal-backend-and-dashboards.md"),
+            (root_dir / "wiki" / "troubleshooting.md", vault_dir / "troubleshooting.md"),
+            (root_dir / "references" / "sources.md", vault_dir / "sources.md"),
+            (root_dir / "templates" / "change-receipt.md", vault_dir / "templates" / "change-receipt.md"),
+            (root_dir / "templates" / "subaccount-inventory.md", vault_dir / "templates" / "subaccount-inventory.md"),
+            (root_dir / "templates" / "unnerf-audit-receipt.md", vault_dir / "templates" / "unnerf-audit-receipt.md"),
+        ]
+        for src_file, dst_file in mirrored_pairs:
+            self.assertEqual(
+                src_file.read_bytes(),
+                dst_file.read_bytes(),
+                f"{dst_file.relative_to(root_dir)} drifted from {src_file.relative_to(root_dir)}",
+            )
 
 
 class Stage4ABattleTestRegressionTests(unittest.TestCase):
@@ -4361,7 +4378,7 @@ class Stage4ABattleTestRegressionTests(unittest.TestCase):
         fake_inv = V040ZeroFrictionSubaccountTests()._make_v040_client()
         fake_inv.fail_paths[("GET", "/invoices/syntheticInv12345")] = HighLevelError("HighLevel HTTP 500 (Internal server error)", status_code=500)
         with self.assertRaises(HighLevelError) as ctx_isend:
-            make_invoice_send_plan(fake_inv, invoice_id="syntheticInv12345")
+            make_invoice_send_plan(fake_inv, invoice_id="syntheticInv12345", user_id="usr_12345678")
         self.assertIn("24-character hex", str(ctx_isend.exception))
         with self.assertRaises(HighLevelError) as ctx_ivoid:
             make_invoice_void_plan(fake_inv, invoice_id="syntheticInv12345")
@@ -4378,6 +4395,560 @@ class Stage4ABattleTestRegressionTests(unittest.TestCase):
             execute(parser().parse_args(["contact-get", "--contact-id", "ZZZZZZZZZZZZZZZZ9999"]), client_factory=lambda: fake_cnt)
         self.assertIn("not found or invalid contact ID", str(ctx_cget.exception))
         self.assertNotIn("A failed write may have reached the service.", str(ctx_cget.exception))
+
+
+class Stage4CCarbonPass1RemediationTests(unittest.TestCase):
+    def test_high01_dot_segment_path_traversal_rejected(self) -> None:
+        from legends_gohighlevel.api import (
+            CONTAINER_RE,
+            SSH_TARGET_RE,
+            BackendClient,
+            Client,
+            save_subaccount_profile,
+            valid_object_key,
+        )
+
+        self.assertEqual(valid_object_key("custom_objects.vehicles"), "custom_objects.vehicles")
+        for bad_key in ("..", "a..b", ".abc", "abc.", "a"):
+            with self.assertRaises(HighLevelError):
+                valid_object_key(bad_key)
+
+        c = Client(token="pit-1234567890abcdef", location_id="loc_12345678")
+        self.assertTrue(c._allowed_path("/objects/custom_objects.vehicles"))
+        self.assertTrue(c._allowed_write_path("/objects/custom_objects.vehicles/records"))
+        for bad_path in (
+            "/objects/..",
+            "/objects/a..b",
+            "/objects/../records",
+            "/objects/../records/search",
+            "/objects/../records/rec_12345678",
+            "/associations/objectKey/..",
+            "/associations/objectKey/a..b",
+        ):
+            self.assertFalse(c._allowed_path(bad_path), f"Expected _allowed_path to reject {bad_path}")
+            self.assertFalse(c._allowed_write_path(bad_path), f"Expected _allowed_write_path to reject {bad_path}")
+
+        b = BackendClient(token_id="tok_backend_12345678", company_id="cmp_12345678")
+        self.assertTrue(b._allowed_path("/email-isv/feature/domain/mail.example.com"))
+        self.assertTrue(b._allowed_write_path("/email-isv/feature/domain/set-default-headers/mail.example.com"))
+        for bad_bpath in (
+            "/email-isv/feature/domain/..",
+            "/email-isv/feature/domain/a..b",
+            "/email-isv/feature/domain/set-default-headers/..",
+            "/email-isv/feature/domain/unset-default-headers/a..b",
+        ):
+            self.assertFalse(b._allowed_path(bad_bpath), f"Expected BackendClient _allowed_path to reject {bad_bpath}")
+            self.assertFalse(b._allowed_write_path(bad_bpath), f"Expected BackendClient _allowed_write_path to reject {bad_bpath}")
+
+        self.assertIsNotNone(CONTAINER_RE.fullmatch("ghl-worker.1"))
+        self.assertIsNone(CONTAINER_RE.fullmatch(".."))
+        self.assertIsNone(CONTAINER_RE.fullmatch("a..b"))
+        self.assertIsNotNone(SSH_TARGET_RE.fullmatch("ubuntu@10.0.0.1"))
+        self.assertIsNotNone(SSH_TARGET_RE.fullmatch("user.name@worker-1.example.com"))
+        for bad_ssh in ("..@host", "user@..", "user@a..b", ".user@host", "user@.host", "user@host."):
+            self.assertIsNone(SSH_TARGET_RE.fullmatch(bad_ssh), f"Expected SSH_TARGET_RE to reject {bad_ssh}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_file = Path(tmp) / "config.json"
+            with mock.patch.dict(os.environ, {"GHL_CONFIG_FILE": str(cfg_file)}, clear=False):
+                with self.assertRaises(HighLevelError):
+                    save_subaccount_profile(
+                        profile="..",
+                        location_id="loc_12345678",
+                        pit="pit-1234567890abcdef",
+                    )
+
+    def test_high02_delete_last_profile_wipes_root_pit_and_handles_stale_ghl_profile(self) -> None:
+        from legends_gohighlevel.api import delete_subaccount_profile, save_subaccount_profile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_file = Path(tmp) / "config.json"
+            env = {
+                "GHL_CONFIG_FILE": str(cfg_file),
+                "GHL_PROFILE": "temp-client",
+                "GHL_PIT": "",
+                "GHL_ACCESS_TOKEN": "",
+                "GHL_LOCATION_ID": "",
+            }
+            with mock.patch.dict(os.environ, env, clear=False):
+                save_subaccount_profile(
+                    profile="temp-client",
+                    location_id="loc_temp_12345",
+                    pit="pit-1234567890abcdef",
+                    set_default=True,
+                )
+                deleted = delete_subaccount_profile(profile="temp-client")
+                self.assertEqual(deleted["deleted_profile"], "temp-client")
+                self.assertIsNone(deleted["default_profile"])
+                self.assertFalse(deleted["config"]["token_present"])
+                self.assertEqual(deleted["config"]["location_id"], "")
+                raw_disk = json.loads(cfg_file.read_text(encoding="utf-8"))
+                self.assertNotIn("pit", raw_disk)
+                self.assertNotIn("token", raw_disk)
+                self.assertNotIn("location_id", raw_disk)
+                self.assertEqual(raw_disk["profiles"], {})
+
+    def test_high03_invoice_send_payload_and_plan_hash(self) -> None:
+        from legends_gohighlevel.crm import make_invoice_send_plan
+
+        fake = V040ZeroFrictionSubaccountTests()._make_v040_client()
+        plan_email = make_invoice_send_plan(
+            fake,
+            invoice_id="inv_12345678",
+            user_id="usr_12345678",
+            action="sms_and_email",
+            from_name="Billing Team",
+            from_email="billing@example.com",
+            live_mode=True,
+        )
+        payload = plan_email["proposed_request"]["payload"]
+        self.assertEqual(payload["userId"], "usr_12345678")
+        self.assertEqual(payload["action"], "sms_and_email")
+        self.assertTrue(payload["liveMode"])
+        self.assertEqual(payload["sentFrom"], {"fromName": "Billing Team", "fromEmail": "billing@example.com"})
+
+        plan_manual = make_invoice_send_plan(
+            fake,
+            invoice_id="inv_12345678",
+            user_id="usr_12345678",
+            action="send_manually",
+        )
+        self.assertNotEqual(plan_email["sha256"], plan_manual["sha256"])
+
+        with self.assertRaises(HighLevelError):
+            make_invoice_send_plan(fake, invoice_id="inv_12345678", user_id="usr_12345678", action="carrier_pigeon")
+
+        cli_prev = execute(
+            parser().parse_args([
+                "invoice-send",
+                "--invoice-id",
+                "inv_12345678",
+                "--user-id",
+                "usr_12345678",
+                "--action",
+                "sms",
+                "--from-name",
+                "Ops Desk",
+                "--from-email",
+                "ops@example.com",
+            ]),
+            client_factory=lambda: fake,
+        )
+        self.assertEqual(cli_prev["plan"]["proposed_request"]["payload"]["action"], "sms")
+        self.assertEqual(cli_prev["plan"]["proposed_request"]["payload"]["userId"], "usr_12345678")
+        self.assertEqual(cli_prev["plan"]["proposed_request"]["payload"]["sentFrom"]["fromEmail"], "ops@example.com")
+
+    def test_medium01_delete_readbacks_reject_false_verified_on_429_5xx_403_and_network(self) -> None:
+        from legends_gohighlevel.crm import (
+            apply_contact_delete_plan,
+            apply_object_record_delete_plan,
+            apply_opportunity_delete_plan,
+            make_contact_delete_plan,
+            make_object_record_delete_plan,
+            make_opportunity_delete_plan,
+        )
+
+        class ErrorReadbackClient:
+            def __init__(self, readback_errors: list[HighLevelError]) -> None:
+                self.location_id = "loc_12345678"
+                self.auth_kind = "pit"
+                self.last_rate_limits: dict[str, Any] = {}
+                self.readback_errors = list(readback_errors)
+                self.get_attempts = 0
+                self.deleted = False
+
+            def request(self, method: str, path: str, body=None, query=None, version="2021-07-28"):
+                if method == "DELETE":
+                    self.deleted = True
+                    return {"succeded": True}
+                if method == "GET" and not self.deleted:
+                    if "/contacts/" in path:
+                        return {"contact": {"id": "cnt_12345678", "tags": []}}
+                    if "/opportunities/" in path:
+                        return {"opportunity": {"id": "opp_12345678", "name": "Deal"}}
+                    if "/objects/" in path:
+                        return {"record": {"id": "rec_12345678", "properties": {}}}
+                self.get_attempts += 1
+                err = self.readback_errors[min(self.get_attempts - 1, len(self.readback_errors) - 1)]
+                raise err
+
+        # 403 must fail immediately without retries on all 3 delete readbacks
+        for label, mk, ap, kw in (
+            ("contact", make_contact_delete_plan, apply_contact_delete_plan, {"contact_id": "cnt_12345678"}),
+            ("opp", make_opportunity_delete_plan, apply_opportunity_delete_plan, {"opportunity_id": "opp_12345678"}),
+            ("obj", make_object_record_delete_plan, apply_object_record_delete_plan, {"object_key": "custom_objects.vehicles", "record_id": "rec_12345678"}),
+        ):
+            c403 = ErrorReadbackClient([HighLevelError("HighLevel HTTP 403 (missing_scope)", status_code=403, error_kind="missing_scope")])
+            plan = mk(c403, **kw)
+            with self.assertRaises(HighLevelError):
+                ap(c403, plan, confirm_location=c403.location_id, confirm_plan=plan["sha256"], readback_delays=[0, 0])
+            self.assertEqual(c403.get_attempts, 1, f"{label} should not retry 403")
+
+            # Persistent 429 / 503 / network error must retry then raise, never claim verified=True
+            for err in (
+                HighLevelError("HighLevel HTTP 429 (rate_limited)", status_code=429),
+                HighLevelError("HighLevel HTTP 503 (service unavailable)", status_code=503),
+                HighLevelError("HighLevel connection failed. No automatic retry."),
+            ):
+                ct = ErrorReadbackClient([err])
+                plan_t = mk(ct, **kw)
+                with self.assertRaises(HighLevelError):
+                    ap(ct, plan_t, confirm_location=ct.location_id, confirm_plan=plan_t["sha256"], readback_delays=[0, 0])
+                self.assertEqual(ct.get_attempts, 3, f"{label} should retry transient readback error")
+
+            # Transient 503 followed by 404 proves deletion cleanly
+            crec = ErrorReadbackClient([
+                HighLevelError("HighLevel HTTP 503", status_code=503),
+                HighLevelError("HighLevel HTTP 404", status_code=404),
+            ])
+            plan_r = mk(crec, **kw)
+            applied = ap(crec, plan_r, confirm_location=crec.location_id, confirm_plan=plan_r["sha256"], readback_delays=[0, 0])
+            self.assertTrue(applied["verified"])
+            self.assertEqual(crec.get_attempts, 2)
+
+        # HTTP 400 on contact/object is accepted only when error_kind != missing_scope; HTTP 400 on opp raises
+        c_cnt_400 = ErrorReadbackClient([HighLevelError("HighLevel HTTP 400 (Contact not found)", status_code=400, error_kind="validation_error")])
+        p_cnt = make_contact_delete_plan(c_cnt_400, contact_id="cnt_12345678")
+        self.assertTrue(apply_contact_delete_plan(c_cnt_400, p_cnt, confirm_location=c_cnt_400.location_id, confirm_plan=p_cnt["sha256"], readback_delays=[0])["verified"])
+
+        c_opp_400 = ErrorReadbackClient([HighLevelError("HighLevel HTTP 400", status_code=400, error_kind="validation_error")])
+        p_opp = make_opportunity_delete_plan(c_opp_400, opportunity_id="opp_12345678")
+        with self.assertRaises(HighLevelError):
+            apply_opportunity_delete_plan(c_opp_400, p_opp, confirm_location=c_opp_400.location_id, confirm_plan=p_opp["sha256"], readback_delays=[0])
+
+    def test_medium02_normalize_custom_fields_dotless_keys_and_explicit_ids(self) -> None:
+        from legends_gohighlevel.crm import _normalize_custom_fields
+
+        normalized = _normalize_custom_fields(
+            {
+                "lead_score": "92",
+                "deal-source": "partner",
+                "contact.vat_number": "US123",
+                "leadscorepriority": "high",
+                "cf123456": "short",
+                "6578278e879ad2646715ba9c": "oid_val",
+                "AbCdEfGh1234567890Xy": "ghl_id_val",
+            }
+        )
+        by_val = {entry["field_value"]: entry for entry in normalized}
+        for val, expected_key in (
+            ("92", "lead_score"),
+            ("partner", "deal-source"),
+            ("US123", "contact.vat_number"),
+            ("high", "leadscorepriority"),
+            ("short", "cf123456"),
+        ):
+            self.assertIn("key", by_val[val])
+            self.assertNotIn("id", by_val[val])
+            self.assertEqual(by_val[val]["key"], expected_key)
+        self.assertEqual(by_val["oid_val"].get("id"), "6578278e879ad2646715ba9c")
+        self.assertEqual(by_val["ghl_id_val"].get("id"), "AbCdEfGh1234567890Xy")
+
+        explicit_list = _normalize_custom_fields([{"id": "custom_explicit_id", "field_value": "keep"}])
+        self.assertEqual(explicit_list, [{"id": "custom_explicit_id", "field_value": "keep"}])
+
+    def test_medium03_calendar_slots_timezone_boundaries_and_31_day_cap(self) -> None:
+        from datetime import datetime, timedelta, timezone
+        import zoneinfo
+        from legends_gohighlevel.crm import _to_epoch_ms, list_calendar_free_slots
+
+        # UTC end-of-day includes .999 ms
+        utc_start = int(_to_epoch_ms("2026-12-01", end_of_day=False, tz_name="UTC"))
+        utc_end = int(_to_epoch_ms("2026-12-01", end_of_day=True, tz_name="UTC"))
+        self.assertEqual(utc_end - utc_start, 86400 * 1000 - 1)
+
+        # Wall-clock timezone boundary computation (PST = UTC-8 -> +8h relative to UTC midnight)
+        pst_tz = timezone(timedelta(hours=-8))
+        with mock.patch("legends_gohighlevel.crm.zoneinfo.ZoneInfo", return_value=pst_tz):
+            la_start = int(_to_epoch_ms("2026-12-01", end_of_day=False, tz_name="America/Los_Angeles"))
+            la_end = int(_to_epoch_ms("2026-12-01", end_of_day=True, tz_name="America/Los_Angeles"))
+            naive_iso = int(_to_epoch_ms("2026-12-01T09:30:00", end_of_day=False, tz_name="America/Los_Angeles"))
+        self.assertEqual(la_start - utc_start, 8 * 3600 * 1000)
+        self.assertEqual(la_end - utc_end, 8 * 3600 * 1000)
+        expected_naive = int((datetime(2026, 12, 1, 17, 30, 0, tzinfo=timezone.utc) - datetime(1970, 1, 1, tzinfo=timezone.utc)).total_seconds() * 1000)
+        self.assertEqual(naive_iso, expected_naive)
+
+        # Invalid IANA timezone raises when available_timezones() is non-empty, falls back to UTC when empty
+        with mock.patch("legends_gohighlevel.crm.zoneinfo.ZoneInfo", side_effect=zoneinfo.ZoneInfoNotFoundError("No tz")):
+            with mock.patch("legends_gohighlevel.crm.zoneinfo.available_timezones", return_value={"America/New_York"}):
+                with self.assertRaises(HighLevelError) as ctx_tz:
+                    _to_epoch_ms("2026-12-01", tz_name="Mars/Olympus_Mons")
+                self.assertIn("Invalid IANA timezone", str(ctx_tz.exception))
+            with mock.patch("legends_gohighlevel.crm.zoneinfo.available_timezones", return_value=set()):
+                fallback_ms = int(_to_epoch_ms("2026-12-01", end_of_day=False, tz_name="America/Los_Angeles"))
+                self.assertEqual(fallback_ms, utc_start)
+
+        # Reject ranges exceeding 31 days before making any API call
+        fake = V040ZeroFrictionSubaccountTests()._make_v040_client()
+        fake.calls.clear()
+        with self.assertRaises(HighLevelError) as ctx_cap:
+            list_calendar_free_slots(
+                fake,
+                calendar_id="cal_12345678",
+                start_date="2026-12-01",
+                end_date="2027-01-05",
+                timezone="UTC",
+            )
+        self.assertIn("31-day", str(ctx_cap.exception))
+        self.assertEqual(fake.calls, [])
+
+    def test_medium04_ghl_profile_precedence_incomplete_guard_and_profiles_matrix(self) -> None:
+        from legends_gohighlevel.api import load_subaccount_config
+        from legends_gohighlevel.crm import inspect_profiles_matrix
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_file = Path(tmp) / "config.json"
+            cfg_file.write_text(
+                json.dumps(
+                    {
+                        "default_profile": "alpha",
+                        "location_id": "loc_alpha_1234",
+                        "pit": "pit-1234567890abcdef",
+                        "profiles": {
+                            "alpha": {"name": "Alpha", "location_id": "loc_alpha_1234", "pit": "pit-1234567890abcdef"},
+                            "beta": {"name": "Beta", "location_id": "loc_beta_56789", "pit": "pit-abcdef1234567890"},
+                            "broken": {"name": "Broken", "location_id": "loc_broken_123"},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            env_beta = {
+                "GHL_CONFIG_FILE": str(cfg_file),
+                "GHL_PROFILE": "beta",
+                "GHL_PIT": "pit-valid-token-value-12345",
+                "GHL_LOCATION_ID": "loc_env_99999999",
+            }
+            with mock.patch.dict(os.environ, env_beta, clear=False):
+                loaded = load_subaccount_config()
+                self.assertEqual(loaded["selected_profile"], "beta")
+                self.assertEqual(loaded["location_id"], "loc_beta_56789")
+                self.assertEqual(loaded["_resolved_token"], "pit-abcdef1234567890")
+                self.assertFalse(loaded["env_override"])
+
+            # Incomplete explicit profile raises instead of cross-wiring with root or env
+            env_broken = {**env_beta, "GHL_PROFILE": "broken"}
+            with mock.patch.dict(os.environ, env_broken, clear=False):
+                with self.assertRaises(HighLevelError) as ctx_broken:
+                    load_subaccount_config()
+                self.assertIn("incomplete", str(ctx_broken.exception))
+                self.assertIn("pit", str(ctx_broken.exception))
+
+            # Stale GHL_PROFILE does not break inspect_profiles_matrix
+            env_stale = {**env_beta, "GHL_PROFILE": "deleted-profile"}
+            with mock.patch.dict(os.environ, env_stale, clear=False):
+                fake = V040ZeroFrictionSubaccountTests()._make_v040_client()
+                matrix = inspect_profiles_matrix(
+                    profiles=["alpha", "beta"],
+                    client_factory=lambda profile=None: fake,
+                )
+                self.assertTrue(matrix["ok"])
+                self.assertEqual(matrix["profile_count"], 2)
+
+    def test_medium05_product_upsert_preserves_existing_type_and_store_flag(self) -> None:
+        fake = V040ZeroFrictionSubaccountTests()._make_v040_client()
+        orig_request = fake.request
+
+        def custom_request(method: str, path: str, body=None, query=None, version="2021-07-28"):
+            if method == "GET" and path == "/products/prod_12345678":
+                return {
+                    "product": {
+                        "_id": "prod_12345678",
+                        "name": "Monthly Retainer",
+                        "productType": "SERVICE",
+                        "availableInStore": False,
+                    }
+                }
+            return orig_request(method, path, body=body, query=query, version=version)
+
+        fake.request = custom_request  # type: ignore[method-assign]
+
+        # Update omitting --product-type and availability flags preserves SERVICE and availableInStore=False
+        upd_prev = execute(
+            parser().parse_args([
+                "product-upsert",
+                "--product-id",
+                "prod_12345678",
+                "--name",
+                "Monthly Retainer",
+                "--description",
+                "Updated terms",
+            ]),
+            client_factory=lambda: fake,
+        )
+        upd_payload = upd_prev["plan"]["proposed_request"]["payload"]
+        self.assertEqual(upd_payload["productType"], "SERVICE")
+        self.assertFalse(upd_payload["availableInStore"])
+
+        # Create omitting flags defaults to DIGITAL and True
+        crt_prev = execute(
+            parser().parse_args(["product-upsert", "--name", "Starter Pack"]),
+            client_factory=lambda: fake,
+        )
+        crt_payload = crt_prev["plan"]["proposed_request"]["payload"]
+        self.assertEqual(crt_payload["productType"], "DIGITAL")
+        self.assertTrue(crt_payload["availableInStore"])
+
+        # Passing both --available-in-store and --unavailable-in-store is rejected
+        with self.assertRaises(HighLevelError):
+            execute(
+                parser().parse_args([
+                    "product-upsert",
+                    "--name",
+                    "Conflict Product",
+                    "--available-in-store",
+                    "--unavailable-in-store",
+                ]),
+                client_factory=lambda: fake,
+            )
+
+    def test_low01_scrub_pii_fast_non_backtracking_and_compact_phone(self) -> None:
+        import time
+        from legends_gohighlevel.api import scrub_pii
+
+        t0 = time.monotonic()
+        _ = scrub_pii("a." * 20000)
+        _ = scrub_pii(("a." * 20000) + "@notld")
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 0.5, f"scrub_pii took too long ({elapsed:.3f}s)")
+
+        scrubbed = scrub_pii("Contact (512)555-0199 or test.user@example.com immediately")
+        self.assertNotIn("512", scrubbed)
+        self.assertNotIn("test.user@example.com", scrubbed)
+        self.assertIn("[REDACTED_PHONE]", scrubbed)
+        self.assertIn("[REDACTED_EMAIL]", scrubbed)
+
+    def test_low02_partial_scope_403_degradation_audit_matrix_and_rebrand(self) -> None:
+        from legends_gohighlevel.crm import (
+            inspect_profiles_matrix,
+            make_subaccount_rebrand_plan,
+            subaccount_audit,
+        )
+
+        # subaccount_audit degrades location lane on 403 while probing remaining lanes
+        fake = V040ZeroFrictionSubaccountTests()._make_v040_client()
+        fake.fail_paths[("GET", f"/locations/{fake.location_id}")] = HighLevelError(
+            "HighLevel HTTP 403 (missing_scope)", status_code=403, error_kind="missing_scope"
+        )
+        audit = subaccount_audit(fake)
+        self.assertFalse(audit["ok"])
+        self.assertTrue(audit["degraded"])
+        self.assertIn("locations.readonly", audit["missing_scopes"])
+        self.assertFalse(audit["lanes_status"]["location"]["ok"])
+        self.assertTrue(audit["lanes_status"]["pipelines"]["ok"])
+        self.assertEqual(audit["summary"]["pipelines"], 1)
+
+        # inspect_profiles_matrix degrades location lane on 403 while probing remaining lanes
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_file = Path(tmp) / "config.json"
+            cfg_file.write_text(
+                json.dumps({"profiles": {"p1": {"location_id": fake.location_id, "pit": "pit-1234567890abcdef"}}}),
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {"GHL_CONFIG_FILE": str(cfg_file)}, clear=False):
+                mat = inspect_profiles_matrix(profiles=["p1"], client_factory=lambda profile=None: fake)
+                self.assertFalse(mat["ok"])
+                row = mat["profiles"][0]
+                self.assertFalse(row["ok"])
+                self.assertTrue(row["degraded"])
+                self.assertIn("locations.readonly", row["missing_scopes"])
+                self.assertEqual(row["pipelines"], 1)
+
+        # make_subaccount_rebrand_plan skips 403 on trigger links & calendars with warnings, propagates 503
+        fake_rb = V040ZeroFrictionSubaccountTests()._make_v040_client()
+        fake_rb.fail_paths[("GET", "/links/")] = HighLevelError("HighLevel HTTP 403", status_code=403)
+        fake_rb.fail_paths[("GET", "/calendars/")] = HighLevelError("HighLevel HTTP 403", status_code=403)
+        rb_plan = make_subaccount_rebrand_plan(fake_rb, replace_pairs=[("OldBrand", "NewBrand")])
+        self.assertTrue(any("trigger link" in w.lower() for w in rb_plan.get("warnings", [])))
+        self.assertTrue(any("calendar" in w.lower() for w in rb_plan.get("warnings", [])))
+
+        fake_rb.fail_paths[("GET", "/calendars/")] = HighLevelError("HighLevel HTTP 503", status_code=503)
+        with self.assertRaises(HighLevelError):
+            make_subaccount_rebrand_plan(fake_rb, replace_pairs=[("OldBrand", "NewBrand")])
+
+    def test_low03_social_post_media_mime_from_parsed_path_suffix(self) -> None:
+        from legends_gohighlevel.social import make_social_post_create_plan
+
+        fake = V040ZeroFrictionSubaccountTests()._make_v040_client()
+        plan = make_social_post_create_plan(
+            fake,
+            account_ids=["acct_12345678"],
+            user_id="usr_12345678",
+            summary="Signed media test",
+            media_urls=[
+                "https://storage.googleapis.com/bucket/video.mp4?token=abc123",
+                "https://storage.googleapis.com/bucket/clip.MOV?sig=xyz",
+                "https://storage.googleapis.com/bucket/pic.png?v=2",
+                "https://storage.googleapis.com/bucket/anim.gif",
+                "https://storage.googleapis.com/bucket/hero.webp?w=800",
+                "https://storage.googleapis.com/bucket/photo.jpg?q=90",
+            ],
+        )
+        types = [item["type"] for item in plan["proposed_request"]["payload"]["media"]]
+        self.assertEqual(
+            types,
+            ["video/mp4", "video/mp4", "image/png", "image/gif", "image/webp", "image/jpeg"],
+        )
+
+    def test_low04_subaccount_config_atomic_safe_write_and_cfa_guard(self) -> None:
+        from legends_gohighlevel.api import save_subaccount_profile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_file = Path(tmp) / "config.json"
+            with mock.patch.dict(os.environ, {"GHL_CONFIG_FILE": str(cfg_file)}, clear=False):
+                save_subaccount_profile(
+                    profile="atomic-prof",
+                    location_id="loc_atomic_1234",
+                    pit="pit-1234567890abcdef",
+                    set_default=True,
+                )
+            self.assertTrue(cfg_file.is_file())
+            leftover_tmps = [p for p in Path(tmp).iterdir() if ".tmp." in p.name]
+            self.assertEqual(leftover_tmps, [])
+
+            # Protected folder (Desktop) rejected by _safe_write_text CFA guard
+            desktop_cfg = Path.home() / "Desktop" / "ghl_forbidden_test_config.json"
+            with mock.patch.dict(os.environ, {"GHL_CONFIG_FILE": str(desktop_cfg)}, clear=False):
+                with self.assertRaises(HighLevelError) as ctx_cfa:
+                    save_subaccount_profile(
+                        profile="cfa-prof",
+                        location_id="loc_atomic_1234",
+                        pit="pit-1234567890abcdef",
+                    )
+                self.assertIn("Controlled Folder Access", str(ctx_cfa.exception))
+
+    def test_low05_search_contacts_rejects_mixed_pagination_and_partial_cursors(self) -> None:
+        from legends_gohighlevel.crm import search_contacts
+
+        fake = V040ZeroFrictionSubaccountTests()._make_v040_client()
+        with self.assertRaises(HighLevelError):
+            search_contacts(fake, page=2, start_after_id="cnt_12345678")
+        with self.assertRaises(HighLevelError):
+            search_contacts(fake, filters=[{"field": "tags", "operator": "contains", "value": "vip"}], start_after="1700000000000")
+        with self.assertRaises(HighLevelError):
+            search_contacts(fake, start_after_id="cnt_12345678")
+        with self.assertRaises(HighLevelError):
+            search_contacts(fake, start_after="1700000000000")
+
+        # Complete dual cursor succeeds
+        res = search_contacts(fake, start_after="1700000000000", start_after_id="cnt_12345678")
+        self.assertIn("contacts", res)
+
+    def test_nit03_apply_url_replacements_lowercases_schemeless_host_with_path(self) -> None:
+        from legends_gohighlevel.crm import _apply_url_replacements
+
+        self.assertEqual(
+            _apply_url_replacements("Rankenstein.pro/BookNow", [("Rankenstein", "CanaryBrand")]),
+            "canarybrand.pro/BookNow",
+        )
+        self.assertEqual(
+            _apply_url_replacements("Rankenstein.pro", [("Rankenstein", "CanaryBrand")]),
+            "canarybrand.pro",
+        )
+        self.assertEqual(
+            _apply_url_replacements("Hello Rankenstein. Great team", [("Rankenstein", "CanaryBrand")]),
+            "Hello CanaryBrand. Great team",
+        )
 
 
 if __name__ == "__main__":

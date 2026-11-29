@@ -12,7 +12,7 @@ Status: `0.4.0` ("Zero-Friction Sub-Account + Agency Elite Upgrade") verified ac
 | Official-source knowledge vault, `legends.knowledge-pack/v1` pack, and Empire templates | Completed and verified (exact `wiki/` -> `knowledge/gohighlevel/vault/` parity and SHA-256 checksums) |
 | Attribution and MIT license | Completed |
 | House banner and social image | Rendered and visually inspected |
-| Offline behavior & security tests | Passed 35 unit tests on Windows and POSIX (`test_gohighlevel.py` and `test_social_x_bridge.py`), release hygiene checks, and Windows 11 Defender / EDR guardrails |
+| Offline behavior & security tests | Passed 57 unit tests on Windows and POSIX (`test_gohighlevel.py` and `test_social_x_bridge.py`), release hygiene checks, and Windows 11 Defender / EDR guardrails |
 | Clean wheel and source installation | Passed isolated wheel and source-distribution installs with offline doctor and installed resource smoke (`AGENT-RECIPE.md`, `pack.json`, `routes.json`) |
 | Router recipe and isolated catalog integration | Passed real manager installation/probes against a local archive fixture; intent routing, legacy `legends-gohighlevel-kit` compatibility, and handoff verified |
 | Linux/macOS/Windows hosted CI | Configured in `.github/workflows/checks.yml` across `ubuntu-latest`, `windows-latest`, and `macos-latest` (`3.11`, `3.13`) |

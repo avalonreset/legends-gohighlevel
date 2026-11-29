@@ -193,7 +193,7 @@ legends-gohighlevel social-post-delete --post-id POST_ID
 legends-gohighlevel product-upsert --name "Onboarding Retainer" --product-type SERVICE
 legends-gohighlevel product-delete --product-id PROD_ID
 legends-gohighlevel invoice-create --invoice-json ./invoice.json
-legends-gohighlevel invoice-send --invoice-id INV_ID
+legends-gohighlevel invoice-send --invoice-id INV_ID --user-id USER_ID --action email
 legends-gohighlevel invoice-void --invoice-id INV_ID
 legends-gohighlevel workflow-status --workflow-id WORKFLOW_ID --status published
 legends-gohighlevel x-bridge-sync

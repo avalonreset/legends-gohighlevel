@@ -530,12 +530,20 @@ def make_social_post_create_plan(
     }
     clean_media = [str(u).strip() for u in (media_urls or []) if str(u).strip()]
     if clean_media:
+        media_mime_by_suffix = {
+            ".mp4": "video/mp4",
+            ".mov": "video/mp4",
+            ".png": "image/png",
+            ".gif": "image/gif",
+            ".webp": "image/webp",
+        }
         media_items = []
         for u in clean_media:
             parsed = urllib.parse.urlsplit(u)
             if parsed.scheme != "https" or not parsed.netloc:
                 raise HighLevelError("Media URLs must use https://.")
-            mtype = "video/mp4" if u.lower().endswith(".mp4") else "image/jpeg"
+            suffix = Path(parsed.path.lower()).suffix
+            mtype = media_mime_by_suffix.get(suffix, "image/jpeg")
             media_items.append({"url": u, "type": mtype})
         payload["media"] = media_items
     if schedule_date and schedule_date.strip():

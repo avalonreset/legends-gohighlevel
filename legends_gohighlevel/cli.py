@@ -1138,10 +1138,10 @@ def parser() -> argparse.ArgumentParser:
     prod_up = sub.add_parser("product-upsert", help="Preview or apply creating or updating a sub-account product.")
     prod_up.add_argument("--name", required=True)
     prod_up.add_argument("--product-id", help="Optional existing product ID to update.")
-    prod_up.add_argument("--product-type", default="DIGITAL", choices=["DIGITAL", "PHYSICAL", "SERVICE"])
+    prod_up.add_argument("--product-type", default=None, choices=["DIGITAL", "PHYSICAL", "SERVICE"])
     prod_up.add_argument("--description")
-    prod_up.add_argument("--available-in-store", action="store_true", default=True)
-    prod_up.add_argument("--unavailable-in-store", action="store_true")
+    prod_up.add_argument("--available-in-store", action="store_true", default=False)
+    prod_up.add_argument("--unavailable-in-store", action="store_true", default=False)
     prod_up.add_argument("--apply", action="store_true")
     prod_up.add_argument("--confirm-location")
     prod_up.add_argument("--confirm-plan", help="SHA-256 from the reviewed preview.")
@@ -1164,6 +1164,15 @@ def parser() -> argparse.ArgumentParser:
 
     inv_snd = sub.add_parser("invoice-send", help="Preview or apply sending a sub-account invoice.")
     inv_snd.add_argument("--invoice-id", required=True)
+    inv_snd.add_argument("--user-id", required=True, help="HighLevel user ID sending the invoice.")
+    inv_snd.add_argument(
+        "--action",
+        default="email",
+        choices=["email", "sms", "sms_and_email", "send_manually"],
+        help="Delivery channel for POST /invoices/{invoiceId}/send (default: email).",
+    )
+    inv_snd.add_argument("--from-name", help="Optional sender display name for sentFrom.fromName.")
+    inv_snd.add_argument("--from-email", help="Optional sender email address for sentFrom.fromEmail.")
     inv_snd.add_argument("--live-mode", action="store_true")
     inv_snd.add_argument("--apply", action="store_true")
     inv_snd.add_argument("--confirm-location")
@@ -2750,7 +2759,14 @@ def execute(args, client_factory=Client, backend_factory=BackendClient) -> dict:
     if args.command == "products":
         return list_products(client, limit=args.limit)
     if args.command == "product-upsert":
-        avail = False if getattr(args, "unavailable_in_store", False) else bool(getattr(args, "available_in_store", True))
+        if getattr(args, "available_in_store", False) and getattr(args, "unavailable_in_store", False):
+            raise HighLevelError("Cannot pass both --available-in-store and --unavailable-in-store.")
+        if getattr(args, "unavailable_in_store", False):
+            avail: bool | None = False
+        elif getattr(args, "available_in_store", False):
+            avail = True
+        else:
+            avail = None
         pu_plan = make_product_upsert_plan(
             client,
             name=args.name,
@@ -2794,6 +2810,10 @@ def execute(args, client_factory=Client, backend_factory=BackendClient) -> dict:
         is_plan = make_invoice_send_plan(
             client,
             invoice_id=args.invoice_id,
+            user_id=args.user_id,
+            action=args.action,
+            from_name=args.from_name,
+            from_email=args.from_email,
             live_mode=bool(args.live_mode),
         )
         if not args.apply:

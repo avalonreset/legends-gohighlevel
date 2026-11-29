@@ -8,6 +8,7 @@ import re
 import time
 from typing import Any
 import urllib.parse
+import zoneinfo
 
 from .api import (
     API_VERSION_2021_04,
@@ -47,7 +48,29 @@ EXTENDED_LANES = (
 
 _HTTP_STATUS_RE = re.compile(r"\bHTTP\s+(\d{3})\b")
 _MONGO_OBJECT_ID_RE = re.compile(r"^[0-9a-fA-F]{24}$")
+_CUSTOM_FIELD_ID_RE = re.compile(r"(?=.*\d)[A-Za-z0-9]{16,32}")
 _DEFAULT_READBACK_DELAYS: tuple[float, ...] = (0.35, 0.7, 1.0, 1.5)
+
+
+def _check_delete_readback_error(
+    exc: HighLevelError,
+    *,
+    allow_400_not_found: bool,
+    last_exc_box: list[HighLevelError | None],
+) -> bool:
+    """Classify a HighLevelError during delete readback: True only when absence is proven."""
+    status = _extract_http_status(exc)
+    error_kind = getattr(exc, "error_kind", None)
+    if status == 404:
+        return True
+    if allow_400_not_found and status == 400 and error_kind != "missing_scope":
+        return True
+    if status in {401, 403}:
+        raise exc
+    if status in {429, 500, 502, 503, 504} or status is None:
+        last_exc_box[0] = exc
+        return False
+    raise exc
 
 
 def _poll_readback(
@@ -738,7 +761,7 @@ def _normalize_custom_fields(custom_fields: Any) -> list[dict[str, Any]]:
             k = str(raw_key).strip()
             if not k:
                 continue
-            if "." in k or not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", k):
+            if any(ch in k for ch in (".", "_", "-")) or k.isalpha() or not _CUSTOM_FIELD_ID_RE.fullmatch(k):
                 out.append({"key": k, "field_value": val})
             else:
                 out.append({"id": k, "field_value": val})
@@ -757,8 +780,30 @@ def _normalize_custom_fields(custom_fields: Any) -> list[dict[str, Any]]:
     raise HighLevelError("--custom-fields-json must be a JSON object or array.")
 
 
-def _to_epoch_ms(value: int | str, *, end_of_day: bool = False) -> str:
+def _resolve_timezone(tz_name: str | None):
+    clean = (tz_name or "").strip()
+    if not clean:
+        return timezone.utc
+    if clean.upper() in {"UTC", "ETC/UTC", "Z", "GMT"}:
+        return timezone.utc
+    try:
+        return zoneinfo.ZoneInfo(clean)
+    except zoneinfo.ZoneInfoNotFoundError:
+        if zoneinfo.available_timezones():
+            raise HighLevelError(f"Invalid IANA timezone '{clean}'.") from None
+        return timezone.utc
+    except ValueError:
+        raise HighLevelError(f"Invalid IANA timezone '{clean}'.") from None
+
+
+def _datetime_to_epoch_ms(dt: datetime) -> str:
+    delta = dt.astimezone(timezone.utc) - datetime(1970, 1, 1, tzinfo=timezone.utc)
+    return str((delta.days * 86400 + delta.seconds) * 1000 + (delta.microseconds // 1000))
+
+
+def _to_epoch_ms(value: int | str, *, end_of_day: bool = False, tz_name: str | None = None) -> str:
     """Convert epoch ms integer/string, YYYY-MM-DD, or ISO-8601 timestamp into epoch ms string."""
+    tz = _resolve_timezone(tz_name)
     if isinstance(value, int):
         return str(value)
     raw = str(value or "").strip()
@@ -768,18 +813,22 @@ def _to_epoch_ms(value: int | str, *, end_of_day: bool = False) -> str:
         return raw
     if re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw):
         try:
-            dt = datetime.fromisoformat(raw + ("T23:59:59+00:00" if end_of_day else "T00:00:00+00:00"))
+            year, month, day = (int(part) for part in raw.split("-"))
+            if end_of_day:
+                dt = datetime(year, month, day, 23, 59, 59, 999000, tzinfo=tz)
+            else:
+                dt = datetime(year, month, day, 0, 0, 0, 0, tzinfo=tz)
         except ValueError as exc:
             raise HighLevelError(f"Invalid date '{raw}'; expected YYYY-MM-DD, ISO-8601, or epoch ms.") from exc
-        return str(int(dt.timestamp() * 1000))
+        return _datetime_to_epoch_ms(dt)
     iso_clean = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
     try:
         dt = datetime.fromisoformat(iso_clean)
     except ValueError as exc:
         raise HighLevelError(f"Invalid date '{raw}'; expected YYYY-MM-DD, ISO-8601, or epoch ms.") from exc
     if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return str(int(dt.astimezone(timezone.utc).timestamp() * 1000))
+        dt = dt.replace(tzinfo=tz)
+    return _datetime_to_epoch_ms(dt)
 
 
 def search_contacts(
@@ -795,7 +844,17 @@ def search_contacts(
 ) -> dict[str, Any]:
     loc = client.location_id
     bounded = max(1, min(int(limit), 100))
+    has_start_after = start_after is not None and bool(str(start_after).strip())
+    has_start_after_id = bool(start_after_id and start_after_id.strip())
     used_post = bool(filters is not None or page is not None)
+    if used_post and (has_start_after or has_start_after_id):
+        raise HighLevelError(
+            "Cannot combine --start-after/--start-after-id (GET /contacts/ cursor pagination) with --page or --filters-json (POST /contacts/search)."
+        )
+    if not used_post and (has_start_after != has_start_after_id):
+        raise HighLevelError(
+            "GET /contacts/ cursor pagination requires both --start-after and --start-after-id together."
+        )
     if used_post:
         body: dict[str, Any] = {
             "locationId": loc,
@@ -811,10 +870,10 @@ def search_contacts(
         q: dict[str, Any] = {"locationId": loc, "limit": bounded}
         if query and query.strip():
             q["query"] = query.strip()
-        if start_after is not None and str(start_after).strip():
+        if has_start_after:
             q["startAfter"] = str(start_after).strip()
-        if start_after_id and start_after_id.strip():
-            q["startAfterId"] = start_after_id.strip()
+        if has_start_after_id:
+            q["startAfterId"] = str(start_after_id).strip()
         res = client.request("GET", "/contacts/", query=q)
 
     items = res.get("contacts", [])
@@ -1245,18 +1304,23 @@ def list_calendar_free_slots(
     timezone: str | None = None,
 ) -> dict[str, Any]:
     cid = valid_id(calendar_id)
-    start_ms = _to_epoch_ms(start_date, end_of_day=False)
-    end_ms = _to_epoch_ms(end_date, end_of_day=True)
+    tz_clean = timezone.strip() if (timezone and timezone.strip()) else None
+    start_ms = _to_epoch_ms(start_date, end_of_day=False, tz_name=tz_clean)
+    end_ms = _to_epoch_ms(end_date, end_of_day=True, tz_name=tz_clean)
     if int(start_ms) > int(end_ms):
         raise HighLevelError(
             f"calendar-slots --start-date ({start_date}) must not be after --end-date ({end_date})."
+        )
+    if int(end_ms) - int(start_ms) > 31 * 86400 * 1000:
+        raise HighLevelError(
+            "calendar-slots date range exceeds HighLevel's 31-day maximum; narrow --start-date and --end-date."
         )
     query: dict[str, Any] = {
         "startDate": start_ms,
         "endDate": end_ms,
     }
-    if timezone and timezone.strip():
-        query["timezone"] = timezone.strip()
+    if tz_clean:
+        query["timezone"] = tz_clean
     res = client.request("GET", f"/calendars/{cid}/free-slots", query=query)
     slots_by_date = {
         k: v for k, v in res.items() if k != "traceId"
@@ -1774,8 +1838,17 @@ def apply_opportunity_update_plan(
 
 def subaccount_audit(client: Client) -> dict[str, Any]:
     """Run a comprehensive sub-account health and readiness audit with per-lane graceful degradation."""
-    raw_loc_res = client.request("GET", f"/locations/{client.location_id}")
-    raw_loc = raw_loc_res.get("location", raw_loc_res)
+    lanes_status: dict[str, dict[str, Any]] = {}
+    missing_scopes: list[str] = []
+
+    raw_loc_res = _run_audit_lane(
+        "location",
+        "locations.readonly",
+        lambda: client.request("GET", f"/locations/{client.location_id}"),
+        lanes_status,
+        missing_scopes,
+    )
+    raw_loc = raw_loc_res.get("location", raw_loc_res) if isinstance(raw_loc_res, dict) else {}
     if not isinstance(raw_loc, dict):
         raw_loc = {}
     keep_loc = (
@@ -1797,10 +1870,11 @@ def subaccount_audit(client: Client) -> dict[str, Any]:
     )
     loc_info = {k: raw_loc[k] for k in keep_loc if k in raw_loc}
     required_profile_fields = ["name", "email", "website", "address", "city", "state", "postalCode", "timezone"]
-    missing_profile_fields = [f for f in required_profile_fields if not raw_loc.get(f)]
-
-    lanes_status: dict[str, dict[str, Any]] = {"location": {"ok": True, "scope": "locations.readonly"}}
-    missing_scopes: list[str] = []
+    missing_profile_fields = (
+        [f for f in required_profile_fields if not raw_loc.get(f)]
+        if raw_loc_res is not None
+        else []
+    )
 
     pipelines_info = _run_audit_lane("pipelines", "opportunities.readonly", lambda: list_pipelines(client), lanes_status, missing_scopes)
     opps_info = _run_audit_lane(
@@ -1891,8 +1965,9 @@ def subaccount_audit(client: Client) -> dict[str, Any]:
             )
 
     degraded = any(not st.get("ok") for st in lanes_status.values())
+    location_ok = bool(lanes_status.get("location", {}).get("ok"))
     return {
-        "ok": len(missing_profile_fields) == 0,
+        "ok": location_ok and len(missing_profile_fields) == 0,
         "degraded": degraded,
         "location_id": client.location_id,
         "auth_kind": client.auth_kind,
@@ -2164,7 +2239,7 @@ def inspect_profiles_matrix(
     client_factory=Client,
 ) -> dict[str, Any]:
     """Compare asset and workflow status across multiple configured sub-account profiles with per-lane degradation."""
-    base_cfg = load_subaccount_config()
+    base_cfg = load_subaccount_config(_ignore_env_profile=True)
     available_profiles = list((base_cfg.get("profiles") or {}).keys())
     target_profiles = (
         [p.strip() for p in profiles if p and p.strip()]
@@ -2176,9 +2251,17 @@ def inspect_profiles_matrix(
     for prof_name in target_profiles:
         try:
             c = client_factory(profile=prof_name)
-            loc = location_snapshot(c)["location"]
-            lanes_status: dict[str, dict[str, Any]] = {"location": {"ok": True, "scope": "locations.readonly"}}
+            lanes_status: dict[str, dict[str, Any]] = {}
             missing_scopes: list[str] = []
+
+            loc_res = _run_audit_lane(
+                "location",
+                "locations.readonly",
+                lambda: location_snapshot(c)["location"],
+                lanes_status,
+                missing_scopes,
+            )
+            loc = loc_res if isinstance(loc_res, dict) else {}
 
             wf_res = _run_audit_lane("workflows", "workflows.readonly", lambda: list_workflows(c), lanes_status, missing_scopes)
             pipes_res = _run_audit_lane("pipelines", "opportunities.readonly", lambda: list_pipelines(c), lanes_status, missing_scopes)
@@ -2193,11 +2276,14 @@ def inspect_profiles_matrix(
                 else None
             )
             draft_count = (len(wfs) - pub_count) if (wfs is not None and pub_count is not None) else None
+            loc_ok = bool(lanes_status.get("location", {}).get("ok"))
             degraded = any(not st.get("ok") for st in lanes_status.values())
+            if not loc_ok:
+                all_ok = False
             rows.append(
                 {
                     "profile": prof_name,
-                    "ok": True,
+                    "ok": loc_ok,
                     "degraded": degraded,
                     "location_id": c.location_id,
                     "name": loc.get("name"),
@@ -2737,8 +2823,10 @@ def _apply_url_replacements(url: str, replacements: list[tuple[str, str]]) -> st
             )
     except ValueError:
         pass
-    if "://" not in replaced and "/" not in replaced and "." in replaced:
-        return replaced.lower()
+    if "://" not in replaced:
+        host_part, sep, rest = replaced.partition("/")
+        if "." in host_part and " " not in host_part:
+            return f"{host_part.lower()}{sep}{rest}"
     return replaced
 
 
@@ -2845,12 +2933,19 @@ def make_subaccount_rebrand_plan(
                 }
             )
 
+    preview_warnings: list[str] = []
     link_mutations: list[dict[str, Any]] = []
     if clean_pairs:
         try:
             existing_links = list_trigger_links(client)["links"]
-        except HighLevelError:
-            existing_links = []
+        except HighLevelError as exc:
+            if _extract_http_status(exc) == 403:
+                existing_links = []
+                preview_warnings.append(
+                    "Skipped trigger link discovery (HTTP 403); grant 'links.readonly' and 'links.write' in Settings > Private Integrations to include trigger links in subaccount-rebrand."
+                )
+            else:
+                raise
         for lk in existing_links:
             lid = lk["id"]
             old_name = str(lk.get("name") or "")
@@ -2875,7 +2970,16 @@ def make_subaccount_rebrand_plan(
 
     calendar_mutations: list[dict[str, Any]] = []
     if clean_pairs:
-        existing_cals = list_calendars(client)["calendars"]
+        try:
+            existing_cals = list_calendars(client)["calendars"]
+        except HighLevelError as exc:
+            if _extract_http_status(exc) == 403:
+                existing_cals = []
+                preview_warnings.append(
+                    "Skipped calendar discovery (HTTP 403); grant 'calendars.readonly' and 'calendars.write' in Settings > Private Integrations to include calendars in subaccount-rebrand."
+                )
+            else:
+                raise
         for cal in existing_cals:
             cid = cal["id"]
             old_name = str(cal.get("name") or "")
@@ -2924,11 +3028,14 @@ def make_subaccount_rebrand_plan(
     }
     out = {**plan_core, "sha256": plan_digest(plan_core)}
     if getattr(client, "auth_kind", None) == "pit" and profile_updates:
-        out["warnings"] = [
+        preview_warnings.insert(
+            0,
             "PUT /locations/{locationId} requires Agency-only 'locations.write' scope; sub-account PITs receive HTTP 403. "
             "Applying 'subaccount-rebrand' will skip Business Profile updates with a warning and still apply Custom Values, Trigger Links, and Calendars. "
-            "Agency owners can use 'location-rebrand' to update Business Profile as well."
-        ]
+            "Agency owners can use 'location-rebrand' to update Business Profile as well.",
+        )
+    if preview_warnings:
+        out["warnings"] = preview_warnings
     return out
 
 
@@ -3517,15 +3624,20 @@ def apply_contact_delete_plan(
     req = plan["proposed_request"]
     res = client.request(req["method"], req["path"])
 
+    last_exc: list[HighLevelError | None] = [None]
+
     def _check_deleted() -> bool:
+        last_exc[0] = None
         try:
             rb = client.request("GET", f"/contacts/{cid}")
             rb_c = rb.get("contact", rb) if isinstance(rb, dict) else {}
             return not (isinstance(rb_c, dict) and str(rb_c.get("id") or "") == cid)
-        except HighLevelError:
-            return True
+        except HighLevelError as exc:
+            return _check_delete_readback_error(exc, allow_400_not_found=True, last_exc_box=last_exc)
 
     if not _poll_readback(_check_deleted, delays=readback_delays):
+        if last_exc[0] is not None:
+            raise last_exc[0]
         raise HighLevelError("Contact deletion readback failed; contact is still present.")
     return {
         "mode": "applied",
@@ -3926,15 +4038,20 @@ def apply_opportunity_delete_plan(
     req = plan["proposed_request"]
     res = client.request(req["method"], req["path"])
 
+    last_exc: list[HighLevelError | None] = [None]
+
     def _check_deleted() -> bool:
+        last_exc[0] = None
         try:
             rb = client.request("GET", f"/opportunities/{oid}")
             rb_o = rb.get("opportunity", rb) if isinstance(rb, dict) else {}
             return not (isinstance(rb_o, dict) and str(rb_o.get("id") or "") == oid)
-        except HighLevelError:
-            return True
+        except HighLevelError as exc:
+            return _check_delete_readback_error(exc, allow_400_not_found=False, last_exc_box=last_exc)
 
     if not _poll_readback(_check_deleted, delays=readback_delays):
+        if last_exc[0] is not None:
+            raise last_exc[0]
         raise HighLevelError("Opportunity deletion readback failed; opportunity is still present.")
     return {
         "mode": "applied",
@@ -4527,15 +4644,20 @@ def apply_object_record_delete_plan(
     req = plan["proposed_request"]
     res = client.request(req["method"], req["path"])
 
+    last_exc: list[HighLevelError | None] = [None]
+
     def _check_deleted() -> bool:
+        last_exc[0] = None
         try:
             rb = client.request("GET", f"/objects/{clean_key}/records/{rid}")
             rb_r = rb.get("record", rb) if isinstance(rb, dict) else {}
             return not (isinstance(rb_r, dict) and str(rb_r.get("id") or "") == rid)
-        except HighLevelError:
-            return True
+        except HighLevelError as exc:
+            return _check_delete_readback_error(exc, allow_400_not_found=True, last_exc_box=last_exc)
 
     if not _poll_readback(_check_deleted, delays=readback_delays):
+        if last_exc[0] is not None:
+            raise last_exc[0]
         raise HighLevelError("Object record deletion readback failed; record is still present.")
     return {
         "mode": "applied",
@@ -4690,29 +4812,40 @@ def make_product_upsert_plan(
     *,
     name: str,
     product_id: str | None = None,
-    product_type: str = "DIGITAL",
+    product_type: str | None = None,
     description: str | None = None,
-    available_in_store: bool = True,
+    available_in_store: bool | None = None,
 ) -> dict[str, Any]:
     loc = client.location_id
     clean_name = (name or "").strip()
     if not clean_name:
         raise HighLevelError("Product --name is required.")
-    clean_type = (product_type or "DIGITAL").strip().upper()
-    if clean_type not in {"DIGITAL", "PHYSICAL", "SERVICE"}:
-        raise HighLevelError("Product --product-type must be DIGITAL, PHYSICAL, or SERVICE.")
-    payload: dict[str, Any] = {
-        "name": clean_name,
-        "locationId": loc,
-        "productType": clean_type,
-        "availableInStore": bool(available_in_store),
-    }
-    if description is not None:
-        payload["description"] = description
+    clean_type_override: str | None = None
+    if product_type is not None:
+        clean_type_override = product_type.strip().upper()
+        if clean_type_override not in {"DIGITAL", "PHYSICAL", "SERVICE"}:
+            raise HighLevelError("Product --product-type must be DIGITAL, PHYSICAL, or SERVICE.")
+
     if product_id and product_id.strip():
         pid = valid_id(product_id.strip())
         before_res = client.request("GET", f"/products/{pid}", query={"locationId": loc})
         before = before_res.get("product", before_res) if isinstance(before_res, dict) else {}
+        resolved_type = clean_type_override or str(before.get("productType") or "DIGITAL").strip().upper()
+        if resolved_type not in {"DIGITAL", "PHYSICAL", "SERVICE"}:
+            resolved_type = "DIGITAL"
+        if available_in_store is None:
+            before_avail = before.get("availableInStore")
+            resolved_avail = bool(before_avail) if before_avail is not None else True
+        else:
+            resolved_avail = bool(available_in_store)
+        payload: dict[str, Any] = {
+            "name": clean_name,
+            "locationId": loc,
+            "productType": resolved_type,
+            "availableInStore": resolved_avail,
+        }
+        if description is not None:
+            payload["description"] = description
         plan_core: dict[str, Any] = {
             "resource": "product",
             "action": "update",
@@ -4731,6 +4864,14 @@ def make_product_upsert_plan(
             },
         }
     else:
+        payload = {
+            "name": clean_name,
+            "locationId": loc,
+            "productType": clean_type_override or "DIGITAL",
+            "availableInStore": True if available_in_store is None else bool(available_in_store),
+        }
+        if description is not None:
+            payload["description"] = description
         plan_core = {
             "resource": "product",
             "action": "create",
@@ -4887,10 +5028,39 @@ def _get_invoice_for_plan(client: Client, invoice_id: str) -> dict[str, Any]:
     return before_res.get("invoice", before_res) if isinstance(before_res, dict) else {}
 
 
-def make_invoice_send_plan(client: Client, *, invoice_id: str, live_mode: bool = False) -> dict[str, Any]:
+def make_invoice_send_plan(
+    client: Client,
+    *,
+    invoice_id: str,
+    user_id: str,
+    action: str = "email",
+    from_name: str | None = None,
+    from_email: str | None = None,
+    live_mode: bool = False,
+) -> dict[str, Any]:
     loc = client.location_id
     iid = valid_id(invoice_id)
+    uid = valid_id(user_id)
+    clean_action = (action or "email").strip().lower()
+    if clean_action not in {"email", "sms", "sms_and_email", "send_manually"}:
+        raise HighLevelError(
+            "invoice-send --action must be one of: email, sms, sms_and_email, send_manually."
+        )
     before = _get_invoice_for_plan(client, iid)
+    payload: dict[str, Any] = {
+        "altId": loc,
+        "altType": "location",
+        "userId": uid,
+        "action": clean_action,
+        "liveMode": bool(live_mode),
+    }
+    sent_from: dict[str, str] = {}
+    if from_name is not None and from_name.strip():
+        sent_from["fromName"] = from_name.strip()
+    if from_email is not None and from_email.strip():
+        sent_from["fromEmail"] = from_email.strip()
+    if sent_from:
+        payload["sentFrom"] = sent_from
     plan_core = {
         "resource": "invoice",
         "action": "send",
@@ -4906,11 +5076,7 @@ def make_invoice_send_plan(client: Client, *, invoice_id: str, live_mode: bool =
         "proposed_request": {
             "method": "POST",
             "path": f"/invoices/{iid}/send",
-            "payload": {
-                "altId": loc,
-                "altType": "location",
-                "liveMode": bool(live_mode),
-            },
+            "payload": payload,
         },
     }
     return {**plan_core, "sha256": plan_digest(plan_core)}

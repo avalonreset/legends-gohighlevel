@@ -36,7 +36,7 @@ legends-gohighlevel custom-fields --model contact
 ```
 
 - **Per-lane graceful degradation:** `subaccount-audit` and `profiles-matrix` never abort if a least-privilege PIT lacks optional scopes (such as `voice-ai-agents.readonly`, `conversation-ai.readonly`, or `funnels/redirect.readonly`). They return `lanes_status`, `degraded: true`, and a deduplicated `missing_scopes` checklist.
-- **Calendar slots date normalization:** `calendar-slots` accepts either `YYYY-MM-DD`, full ISO-8601 timestamps, or raw epoch-millisecond integers and converts them automatically to epoch ms for `GET /calendars/{id}/free-slots`.
+- **Calendar slots date normalization:** `calendar-slots` accepts either `YYYY-MM-DD`, full ISO-8601 timestamps, or raw epoch-millisecond integers, interprets date boundaries in `--timezone` when provided (defaulting to UTC), and enforces HighLevel's 31-day maximum window for `GET /calendars/{id}/free-slots`.
 
 ## 2. Agent Studio: Voice AI and Conversation AI inspection
 
@@ -173,6 +173,9 @@ legends-gohighlevel product-upsert --name "Onboarding Retainer" --product-type S
 legends-gohighlevel product-delete --product-id PROD_ID
 
 legends-gohighlevel invoice-create --invoice-json ./invoice-payload.json
-legends-gohighlevel invoice-send --invoice-id INV_ID
+legends-gohighlevel invoice-send --invoice-id INV_ID --user-id USER_ID --action email
 legends-gohighlevel invoice-void --invoice-id INV_ID
 ```
+
+- **Invoice send parameters:** `invoice-send` requires `--user-id` (the sending HighLevel user ID) and accepts `--action` (`email`, `sms`, `sms_and_email`, or `send_manually`; default `email`) plus optional `--from-name` and `--from-email` (`sentFrom`) overrides.
+- **Product upsert preservation:** When updating an existing product via `product-upsert --product-id PROD_ID`, omitting `--product-type` or `--available-in-store`/`--unavailable-in-store` preserves the existing product's `productType` and `availableInStore` values.
