@@ -853,6 +853,8 @@ def extract_worker_token_via_ssh(
         parsed = json.loads(proc.stdout.strip().splitlines()[-1])
     except (ValueError, IndexError):
         raise HighLevelError("Worker IndexedDB token helper returned invalid JSON.") from None
+    if not isinstance(parsed, dict):
+        raise HighLevelError("Worker IndexedDB token helper returned invalid JSON.")
 
     exp_val = parsed.get("exp")
     if isinstance(exp_val, (int, float)) and exp_val <= time.time() + 120:

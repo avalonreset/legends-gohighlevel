@@ -664,9 +664,8 @@ class TokenRefreshTests(HermeticTestCase):
                     api.extract_worker_token_via_ssh(worker_ssh="worker@203.0.113.10")
                 self.assertNotIn("abcdefghijklmnop", str(ctx.exception))
 
-    @unittest.expectedFailure
     def test_ssh_extract_non_object_json_raises_highlevel_error(self) -> None:
-        """OWNER STEP BL-042-1: helper returning a JSON array raises AttributeError (api.py:853-857)."""
+        """BL-042-1 regression: a non-object JSON helper result must raise HighLevelError (api.py:856-857)."""
         proc = subprocess.CompletedProcess([], 0, stdout="[1, 2]", stderr="")
         with mock.patch.object(api.subprocess, "run", return_value=proc):
             with self.assertRaises(HighLevelError):
