@@ -9,6 +9,8 @@
 [![commands](https://img.shields.io/badge/commands-dual--plane%20CLI-000000?style=flat-square&labelColor=000000&color=ff0000)](legends_gohighlevel/cli.py)
 [![license](https://img.shields.io/github/license/avalonreset/legends-gohighlevel?label=license&style=flat-square&labelColor=000000&color=666666)](LICENSE)
 
+[![CTO Legends Module](https://img.shields.io/badge/cto--legends-module%20spec%20%26%20handoff-ff0000?style=flat-square&labelColor=000000)](https://cto-legends.com/modules/legends-gohighlevel) **Live module spec & agent handoff:** [cto-legends.com/modules/legends-gohighlevel](https://cto-legends.com/modules/legends-gohighlevel) | **Free AI readiness grader:** [cto-legends.com/grade](https://cto-legends.com/grade)
+
 **Zero-dependency GoHighLevel (GHL) API v2, Workflows v3, Snapshots V2 batch cloning, workflow step X-ray, and 5-layer agency governance CLI (`legends-gohighlevel`) for coding agents: inventory sub-account topologies and custom fields, diff snapshots and funnels, rebrand internal workflow step templates atomically, enforce SHA-256 plan locks with immediate API readback across CRM and pipeline mutations, and attach source-cited revops runbooks to [`legends-empire`](https://github.com/avalonreset/legends-empire).**
 
 ![Agent Handoff](assets/cards/r1/slot-1-agent-handoff.svg)
